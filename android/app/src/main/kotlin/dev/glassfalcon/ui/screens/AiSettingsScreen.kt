@@ -50,7 +50,7 @@ fun AiSettingsScreen(vm: FlightViewModel) {
         Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Voice Co-Pilot", color = TextSec, fontSize = 11.sp)
-                Text("Off by default. Two modes, pick one:", color = TextSec, fontSize = 10.sp)
+                Text("Off by default. Fully on-device, no cloud, no API keys. Pick one:", color = TextSec, fontSize = 10.sp)
 
                 CopilotModeRow(
                     selected = app.copilotMode == CopilotMode.OFF,
@@ -63,44 +63,98 @@ fun AiSettingsScreen(vm: FlightViewModel) {
                     onClick = { vm.setCopilotMode(CopilotMode.RULE_BASED) },
                 )
                 CopilotModeRow(
-                    selected = app.copilotMode == CopilotMode.AI_ASSISTED,
-                    title = "AI Assisted Copilot (on-device Nano)", desc = "Everything Co-Pilot does, plus push-to-talk questions and drone-action requests (\"return home\", \"take a photo\") answered by on-device Gemini Nano, no API key, no network call.",
-                    onClick = { vm.setCopilotMode(CopilotMode.AI_ASSISTED) },
+                    selected = app.copilotMode == CopilotMode.LOCAL,
+                    enabled = vm.localAiSupported,
+                    title = "Local AI (Gemma)", desc = "Everything Co-Pilot does, plus push-to-talk questions, camera vision (\"what do you see?\"), and drone-action requests (\"return home\", \"take a photo\"), all answered by on-device Gemma. No API key, no network, nothing leaves the phone.",
+                    onClick = { vm.setCopilotMode(CopilotMode.LOCAL) },
                 )
-                CopilotModeRow(
-                    selected = app.copilotMode == CopilotMode.GEMINI_CLOUD,
-                    title = "Gemini Copilot (cloud)", desc = "Uses Google's full Gemini model as the co-pilot, the same voice Q&A and drone actions, but far more capable than on-device Nano. Needs your Gemini API key; sends flight context to Google's cloud each request.",
-                    onClick = { vm.setCopilotMode(CopilotMode.GEMINI_CLOUD) },
-                )
-                CopilotModeRow(
-                    selected = app.copilotMode == CopilotMode.HYBRID,
-                    title = "Hybrid (Nano + Gemini)", desc = "Best of both: on-device Nano recognises your spoken commands INSTANTLY (\"return home\", \"take a photo\") with no network wait, while cloud Gemini writes the richer, better-worded answers for everything conversational. Needs both Nano on this phone and a Gemini key.",
-                    onClick = { vm.setCopilotMode(CopilotMode.HYBRID) },
-                )
-
-                if (app.copilotMode == CopilotMode.AI_ASSISTED || app.copilotMode == CopilotMode.HYBRID) {
-                    Spacer(Modifier.height(4.dp))
-                    NanoStatusPanel(vm)
-                }
-
-                if (app.copilotMode == CopilotMode.GEMINI_CLOUD || app.copilotMode == CopilotMode.HYBRID) {
-                    Spacer(Modifier.height(4.dp))
-                    var gemKey by remember { mutableStateOf(app.geminiApiKey) }
-                    OutlinedTextField(
-                        value = gemKey, onValueChange = { gemKey = it },
-                        label = { Text("Gemini API key", fontSize = 10.sp) },
-                        singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = { vm.setGeminiKey(gemKey) }, modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
-                    ) { Text(if (app.geminiApiKey.isBlank()) "Save Key" else "Update Key", color = Gold, fontSize = 12.sp) }
+                if (!vm.localAiSupported) {
                     Text(
-                        if (app.geminiApiKey.isBlank()) "No key set yet, the Gemini co-pilot needs one. Get a free key at aistudio.google.com."
-                        else "✓ Key saved on this device. Gemini is now the co-pilot for push-to-talk.",
-                        color = if (app.geminiApiKey.isBlank()) DjiRed else DjiGreen, fontSize = 9.sp, lineHeight = 12.sp,
+                        vm.localAiReason() + " Fixed-callout \"Co-Pilot\" mode still works on any phone.",
+                        color = DjiRed, fontSize = 9.sp, lineHeight = 12.sp,
                     )
                 }
+
+                if (app.copilotMode == CopilotMode.LOCAL) {
+                    Spacer(Modifier.height(4.dp))
+                    GemmaStatusPanel(vm)
+                }
+            }
+        }
+
+        // Typed co-pilot Q&A. Push-to-talk was the only way to ask the co-pilot anything; this
+        // types the same question straight into askCoPilot() for quiet environments or when the
+        // mic isn't practical. Answer + thinking state are the same flows the voice path uses.
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Ask the Co-Pilot (typed)", color = TextSec, fontSize = 11.sp)
+                val answer by vm.coPilotAnswer.collectAsState()
+                val thinking by vm.coPilotThinking.collectAsState()
+                var question by remember { mutableStateOf("") }
+                val localReady = app.copilotMode == CopilotMode.LOCAL && vm.localAiSupported
+                OutlinedTextField(
+                    value = question,
+                    onValueChange = { question = it },
+                    label = { Text("Type a question for the co-pilot…", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.askCoPilot(question.trim()); question = "" },
+                        enabled = localReady && question.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
+                    ) { Text("Ask", color = Gold, fontSize = 12.sp) }
+                    // Vision: hands the current live camera frame to Gemma. Question optional — blank
+                    // defaults to "what do you see?" inside the ViewModel.
+                    Button(
+                        onClick = { vm.askCoPilotVision(question.trim()); question = "" },
+                        enabled = localReady,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
+                    ) { Text("👁 What do you see?", color = Gold, fontSize = 12.sp) }
+                }
+                when {
+                    app.copilotMode != CopilotMode.LOCAL ->
+                        Text("Select Local AI (Gemma) above to enable questions and vision.", color = TextSec, fontSize = 9.sp)
+                    !vm.localAiSupported ->
+                        Text("This device can't run the on-device AI co-pilot.", color = TextSec, fontSize = 9.sp)
+                    thinking -> Text("Thinking…", color = Gold, fontSize = 12.sp)
+                    answer.isNotBlank() -> Text(answer, color = TextPri, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+            }
+        }
+
+        // Windy weather keys. GlassFalcon shows a live weather readout when a Windy API key is
+        // set; there was no field to enter one. Point-forecast and map keys are separate Windy
+        // products, so both are offered; leave a field blank to send none for it.
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Weather (Windy API)", color = TextSec, fontSize = 11.sp)
+                val weather by vm.weather.collectAsState()
+                var pointKey by remember { mutableStateOf("") }
+                var mapKey by remember { mutableStateOf("") }
+                OutlinedTextField(
+                    value = pointKey, onValueChange = { pointKey = it },
+                    label = { Text("Windy Point-Forecast key", fontSize = 10.sp) },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = mapKey, onValueChange = { mapKey = it },
+                    label = { Text("Windy Map key (optional)", fontSize = 10.sp) },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { vm.setWindyKeys(pointKey.trim().ifBlank { null }, mapKey.trim().ifBlank { null }, null) },
+                    enabled = pointKey.isNotBlank() || mapKey.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
+                ) { Text("Save keys & fetch", color = Gold, fontSize = 12.sp) }
+                Text(
+                    if (weather != null) "✓ Weather data loaded." else "No weather yet. A free key is at api.windy.com.",
+                    color = if (weather != null) DjiGreen else TextSec, fontSize = 9.sp,
+                )
             }
         }
 
@@ -164,70 +218,14 @@ fun AiSettingsScreen(vm: FlightViewModel) {
             }
         }
 
-        // Cloud LLM code is hidden here, not deleted, AI Assisted Copilot uses on-device Nano
-        // by default and needs no key at all. This only matters on a phone without AICore.
-        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().clickable { vm.setShowCloudAiOptions(!app.showCloudAiOptions) },
-                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        (if (app.showCloudAiOptions) "▾ " else "▸ ") + "Advanced: cloud AI (optional)",
-                        color = TextSec, fontSize = 11.sp,
-                    )
-                }
-                if (app.showCloudAiOptions) {
-                    Text(
-                        "Not needed for AI Assisted Copilot, that runs entirely on-device. Only " +
-                        "useful as a fallback on a phone without Gemini Nano. Setting a key here " +
-                        "means questions route to Google's cloud instead of staying on the phone.",
-                        color = TextSec, fontSize = 9.sp, lineHeight = 12.sp,
-                    )
-                    HorizontalDivider(color = Color(0x33FFFFFF))
-
-                    Text("Cloud model, Gemini (co-pilot Q&A fallback)", color = TextSec, fontSize = 11.sp)
-                    var geminiInput by remember { mutableStateOf(app.geminiApiKey) }
-                    OutlinedTextField(
-                        value = geminiInput,
-                        onValueChange = { geminiInput = it },
-                        label = { Text("Gemini API key", fontSize = 10.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = { vm.setGeminiKey(geminiInput) },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f)),
-                    ) { Text(if (app.geminiApiKey.isBlank()) "Save Key" else "Update Key", color = Gold, fontSize = 12.sp) }
-                    if (app.geminiApiKey.isNotBlank()) {
-                        Text("Key saved on this device (persists across restarts).",
-                            color = TextSec, fontSize = 9.sp)
-                    }
-
-                    HorizontalDivider(color = Color(0x33FFFFFF))
-                    Text("Cloud model, Claude (mission planning)", color = TextSec, fontSize = 11.sp)
-                    Text(
-                        "Set from the Mission tab, a separate key, used only for natural-language " +
-                        "mission planning, not the co-pilot.",
-                        color = TextSec, fontSize = 10.sp,
-                    )
-                    Text(
-                        if (app.claudeApiKey.isBlank()) "Not set" else "Key set",
-                        color = if (app.claudeApiKey.isBlank()) TextSec else DjiGreen, fontSize = 11.sp,
-                    )
-                }
-            }
-        }
-
         Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("On-device (local)", color = TextSec, fontSize = 11.sp)
                 Text(
-                    "Push-to-talk speech recognition runs via the phone's own on-device speech " +
-                    "engine where available, no separate setup. Text answers and drone-action " +
-                    "requests in AI Assisted Copilot mode run on Gemini Nano via AICore, entirely " +
-                    "on-device, see the status above once that mode is selected.",
+                    "The AI co-pilot runs entirely on this phone via Gemma, no API key and nothing " +
+                    "sent to any cloud. Push-to-talk speech recognition uses the phone's own " +
+                    "on-device speech engine where available. Mission planning (Mission tab) is a " +
+                    "separate feature with its own key and is unaffected.",
                     color = TextSec, fontSize = 10.sp,
                 )
             }
@@ -236,50 +234,65 @@ fun AiSettingsScreen(vm: FlightViewModel) {
 }
 
 @Composable
-private fun CopilotModeRow(selected: Boolean, title: String, desc: String, onClick: () -> Unit) {
+private fun CopilotModeRow(
+    selected: Boolean, title: String, desc: String, onClick: () -> Unit, enabled: Boolean = true,
+) {
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp),
+        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick).padding(vertical = 4.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        RadioButton(selected = selected, onClick = onClick, colors = RadioButtonDefaults.colors(selectedColor = DjiGreen))
+        RadioButton(
+            selected = selected, onClick = onClick, enabled = enabled,
+            colors = RadioButtonDefaults.colors(selectedColor = DjiGreen),
+        )
         Column(Modifier.padding(top = 10.dp)) {
-            Text(title, color = TextPri, fontSize = 13.sp)
+            Text(title, color = if (enabled) TextPri else TextSec, fontSize = 13.sp)
             Text(desc, color = TextSec, fontSize = 10.sp, lineHeight = 13.sp)
         }
     }
 }
 
-/** Sanity-checks the device before letting the pilot lean on AI Assisted Copilot, per the
- *  explicit ask to check devices expose Nano before allowing this mode, rather than silently
- *  failing on first PTT press mid-flight. */
+/** On-device Gemma model status: lets the pilot download the (multi-GB) weights before leaning on
+ *  the co-pilot, and reflects a side-loaded file, rather than silently failing on first PTT press. */
 @Composable
-private fun NanoStatusPanel(vm: FlightViewModel) {
-    val status by vm.nanoStatus.collectAsState()
-    val downloading by vm.nanoDownloading.collectAsState()
-    LaunchedEffect(Unit) { vm.refreshNanoStatus() }
+private fun GemmaStatusPanel(vm: FlightViewModel) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val status by vm.gemmaStatus.collectAsState()
+    var modelUrl by remember { mutableStateOf(GemmaModelManager.modelUrl(ctx)) }
+    LaunchedEffect(Unit) { vm.refreshGemmaStatus() }
 
     Column(
         Modifier.fillMaxWidth().glass(shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp), baseAlpha = 0.2f).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        when {
-            downloading -> Text("Downloading on-device model…", color = Gold, fontSize = 11.sp)
-            status == null -> Text("Checking this device for Gemini Nano…", color = TextSec, fontSize = 11.sp)
-            status == com.google.mlkit.genai.common.FeatureStatus.AVAILABLE ->
-                Text("✓ Gemini Nano ready on this device", color = DjiGreen, fontSize = 11.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-            status == com.google.mlkit.genai.common.FeatureStatus.DOWNLOADABLE -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Gemini Nano is supported but not downloaded yet.", color = Gold, fontSize = 11.sp)
-                Button(onClick = { vm.downloadNanoModel() }, colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f))) {
-                    Text("Download on-device model", color = Gold, fontSize = 11.sp)
+        OutlinedTextField(
+            value = modelUrl,
+            onValueChange = { modelUrl = it; GemmaModelManager.saveModelUrl(ctx, it) },
+            label = { Text("Model download URL", fontSize = 10.sp) },
+            singleLine = true,
+            enabled = status.state != GemmaModelManager.State.DOWNLOADING,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        when (status.state) {
+            GemmaModelManager.State.READY ->
+                Text("✓ Gemma model ready on this device", color = DjiGreen, fontSize = 11.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+            GemmaModelManager.State.DOWNLOADING -> {
+                Text("Downloading Gemma model… ${(status.progress * 100).toInt()}%", color = Gold, fontSize = 11.sp)
+                LinearProgressIndicator(progress = { status.progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth(), color = Gold)
+            }
+            GemmaModelManager.State.ERROR -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Model download failed: ${status.error}", color = DjiRed, fontSize = 10.sp, lineHeight = 13.sp)
+                Button(onClick = { vm.downloadGemmaModel() }, colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f))) {
+                    Text("Retry download", color = Gold, fontSize = 11.sp)
                 }
             }
-            status == com.google.mlkit.genai.common.FeatureStatus.DOWNLOADING -> Text("Model download in progress…", color = Gold, fontSize = 11.sp)
-            else -> Text(
-                "This phone doesn't support Gemini Nano, AI Assisted Copilot's Q&A won't work " +
-                "here. Fixed-callout mode (\"Co-Pilot\") still works on any phone. Use the " +
-                "Advanced cloud fallback below if you want Q&A anyway on this device.",
-                color = DjiRed, fontSize = 10.sp, lineHeight = 13.sp,
-            )
+            GemmaModelManager.State.NOT_PRESENT -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Gemma model isn't on this phone yet (several GB). Download it once, then it stays on-device.", color = Gold, fontSize = 11.sp, lineHeight = 14.sp)
+                Button(onClick = { vm.downloadGemmaModel() }, colors = ButtonDefaults.buttonColors(containerColor = Gold.copy(alpha = 0.2f))) {
+                    Text("Download Gemma model", color = Gold, fontSize = 11.sp)
+                }
+                Text("Or side-load it: adb push the .task file to the app's files dir as ${GemmaModelManager.MODEL_FILE}.", color = TextSec, fontSize = 9.sp, lineHeight = 12.sp)
+            }
         }
     }
 }
@@ -362,7 +375,10 @@ private fun ControllerKnob(modifier: Modifier) {
 
 @Composable
 private fun AntennaStub(modifier: Modifier) {
-    Box(modifier.width(10.dp).height(20.dp).background(Color(0xFF3A4048), RoundedCornerShape(3.dp)))
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.width(6.dp).height(22.dp).background(Color(0xFF4A515B), RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)))
+        Box(Modifier.width(12.dp).height(6.dp).background(Color(0xFF2A313B), RoundedCornerShape(3.dp)))
+    }
 }
 
 /** Fixed-function button (Home/Pause), shown dim and non-interactive, purely as a landmark so

@@ -1,0 +1,45 @@
+# Android / Gradle
+android/**/build/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/captures/
+*.apk
+*.aab
+*.aar
+
+# Release signing and local-only secrets
+*.jks
+*.keystore
+!android/app/src/debug/**
+keystore.properties
+android/keystore.properties
+local.properties
+*.key
+*.crt
+!android/app/src/main/res/**/*.crt
+
+# Hardware-bound activation token and extracted private keys
+android/app/src/main/assets/flysafe/activation_token.bin
+RSA_PRIVATE_KEY.pem
+RSA_PRIVATE_KEY.der
+AUTH_KEYS.md
+
+# Local/private plugins (never committed)
+plugins/local/*
+!plugins/local/README.md
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Editor / OS / Release staging
+.claude/
+.idea/
+.vscode/
+.DS_Store
+release-artifacts/

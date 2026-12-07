@@ -214,6 +214,12 @@ class DumlConnection {
         try { captureSink?.write(buf, 0, n) } catch (_: Exception) {}
     }
 
+    // Outbound (app→aircraft) frame tap, mirrors how inbound frames already reach the app-side
+    // FlightDumpRecorder. Fires per send with the DUML packet, so the readable dump captures TX as
+    // well as RX (the raw .bin captureSink already has both; this makes the human-readable trace
+    // complete too). Invoked on the caller's send thread; keep the callback cheap.
+    @Volatile var onTx: ((cmdSet: Int, cmdId: Int, raw: ByteArray) -> Unit)? = null
+
     fun addListener(l: FrameListener) { listeners.add(l) }
     fun removeListener(l: FrameListener) { listeners.remove(l) }
 
@@ -313,7 +319,29 @@ class DumlConnection {
     /** Send under an explicit source identity. Almost everything uses [MOBILE_APP] (0x02), but the
      *  index-based FlyC param protocol (0x03/0xe0..0xe3) is only honored for the PC/assistant
      *  identity ([PC] = 0x0a), confirmed live on wm240; the FC silently ignores those under 0x02. */
+    // GO4-parity (2026-07-07): a DJI GO4 capture of a genuinely locked 30 m FC shows GO4 lifts the
+    // cap with the mobile-GPS stream (0x03/0x20) + the one-shot 0x03/0xDA burst and sends ZERO
+    // 0x03/0xf9 config-table writes — our writes appear to re-lock the FC. When this is on, every
+    // config WRITE (0x03/0xf9 by hash, 0x03/0xe3 by index) is dropped at the wire so the outbound
+    // traffic matches GO4. Everything GO4 itself sends passes through: reads (0xf7/0xf8), the GPS
+    // stream (0x20), the 0xDA burst, the 3 sparse 0x11/0x43 auth frames, sticks and camera.
+    @Volatile var minimalUnlockMode = false
+
     fun sendAs(src: Int, dst: Int, cmdSet: Int, cmdId: Int, payload: ByteArray = byteArrayOf()): Int {
+        val isConfigWrite =
+            (cmdSet == 0x03 && cmdId == 0xf9) ||   // FC config WRITE by hash (re-locks the cap)
+            (cmdSet == 0x03 && cmdId == 0xe3)      // FC config WRITE by index (sport/wind tunes)
+        if (isConfigWrite) {
+            // Instrumented so a race/leak is visible in logcat (tag GF_UNLOCK). If minimalUnlockMode
+            // is somehow false when one of these fires, it is LOGGED AS A LEAK and we can see it,
+            // rather than silently re-locking the 30 m cap.
+            if (minimalUnlockMode) {
+                android.util.Log.w("GF_UNLOCK", "BLOCKED 0x%02x/0x%02x config write (minimalUnlockMode=ON)".format(cmdSet, cmdId))
+                return -1   // dropped; not transmitted, not captured.
+            } else {
+                android.util.Log.e("GF_UNLOCK", "LEAK! 0x%02x/0x%02x config write SENT while minimalUnlockMode=OFF".format(cmdSet, cmdId))
+            }
+        }
         val s = seq.incrementAndGet() and 0xffff
         val pkt = buildPacket(src, dst, s, REQ, cmdSet, cmdId, payload)
         when (transport) {
@@ -321,6 +349,9 @@ class DumlConnection {
             Transport.USB -> { usbConn?.bulkTransfer(usbOut, pkt, pkt.size, 2000); capture(pkt, pkt.size) }
             Transport.AOA -> aoaWrap(pkt)
             Transport.NONE -> Unit
+        }
+        if (transport != Transport.NONE) {
+            try { onTx?.invoke(cmdSet, cmdId, pkt) } catch (_: Exception) {}
         }
         return s
     }
@@ -419,20 +450,27 @@ class DumlConnection {
         var i = 0
         while (i + 8 <= acc.size) {
             if (acc[i] == 0x55.toByte() && acc[i + 1] == 0xcc.toByte()) {
-                val len = (acc[i + 4].toInt() and 0xff) or
-                          ((acc[i + 5].toInt() and 0xff) shl 8) or
-                          ((acc[i + 6].toInt() and 0xff) shl 16) or
-                          ((acc[i + 7].toInt() and 0xff) shl 24)
-                if (len < 0 || len > 65536) { i++; continue }
-                if (i + 8 + len > acc.size) break  // wait for more data
-                val payload = acc.copyOfRange(i + 8, i + 8 + len)
-                when {
-                    acc[i + 2] == 0x49.toByte() && acc[i + 3] == 0x57.toByte() ->
+                val tagL = acc[i + 2]
+                val tagH = acc[i + 3]
+                // Verify packet tag is either DUML (0x49 0x57) or Video (0x4a 0x57)
+                if ((tagL == 0x49.toByte() && tagH == 0x57.toByte()) ||
+                    (tagL == 0x4a.toByte() && tagH == 0x57.toByte())) {
+                    val len = (acc[i + 4].toInt() and 0xff) or
+                              ((acc[i + 5].toInt() and 0xff) shl 8) or
+                              ((acc[i + 6].toInt() and 0xff) shl 16) or
+                              ((acc[i + 7].toInt() and 0xff) shl 24)
+                    if (len < 0 || len > 65536) { i++; continue }
+                    if (i + 8 + len > acc.size) break  // wait for more data
+                    val payload = acc.copyOfRange(i + 8, i + 8 + len)
+                    if (tagL == 0x49.toByte()) {
                         dispatchAcc(payload)
-                    acc[i + 2] == 0x4a.toByte() && acc[i + 3] == 0x57.toByte() ->
+                    } else {
                         videoListeners.forEach { it(payload) }
+                    }
+                    i += 8 + len
+                } else {
+                    i++ // False magic match, skip one byte and search again
                 }
-                i += 8 + len
             } else {
                 i++
             }

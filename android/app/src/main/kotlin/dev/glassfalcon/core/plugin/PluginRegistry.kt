@@ -12,13 +12,17 @@ import dev.glassfalcon.core.plugin.stream.EncryptedStreamPlugin
 
 /**
  * The compiled-in set of optional plugins plus their per-device enable state (SharedPreferences,
- * same idiom as the rest of the app). New plugins are added to [all]; nothing here is dynamically
- * loaded, see [GlassFalconPlugin]'s note on why these are first-party rather than sandboxed.
+ * same idiom as the rest of the app). New plugins are added to [all]; optional local plugins in
+ * `plugins/local/` are discovered reflectively when compiled into a local build.
  */
 object PluginRegistry {
-    val all: List<GlassFalconPlugin> = listOf(
-        EncryptedStreamPlugin,
-    )
+    val all: List<GlassFalconPlugin> = buildList {
+        add(EncryptedStreamPlugin)
+        runCatching {
+            Class.forName("dev.glassfalcon.core.plugin.local.FalconRelayAutoConfig")
+                .getField("INSTANCE").get(null) as? GlassFalconPlugin
+        }.getOrNull()?.let { add(it) }
+    }
 
     fun byId(id: String): GlassFalconPlugin? = all.firstOrNull { it.id == id }
 

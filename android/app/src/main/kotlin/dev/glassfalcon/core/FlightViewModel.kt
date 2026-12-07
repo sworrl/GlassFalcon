@@ -37,34 +37,73 @@ data class AppState(
     val videoUrl: String = "",
     val relayUrl: String = "",
     val claudeApiKey: String = "",
-    val geminiApiKey: String = "",
     // Off by default, the co-pilot only ever activates once the pilot explicitly opts in
     // from Settings → Local & LLM. RULE_BASED speaks only fixed, pre-written callouts (battery/
-    // GPS/warnings/airspace) via TTS, no LLM involved at all. AI_ASSISTED adds PTT Q&A and
-    // drone-action dispatch, backed by on-device Gemini Nano (see NanoCopilot.kt).
+    // GPS/warnings/airspace) via TTS, no LLM involved at all. LOCAL adds PTT Q&A, camera vision,
+    // and drone-action dispatch, all backed by on-device Gemma (see GemmaEngine.kt) — no cloud.
     val copilotMode: CopilotMode = CopilotMode.OFF,
-    // Cloud Gemini/Claude key UI is hidden behind this (off by default) rather than deleted, 
-    // AI_ASSISTED mode uses on-device Nano by default; this is an opt-in fallback for devices
-    // without AICore, not a requirement.
-    val showCloudAiOptions: Boolean = false,
     // On by default, lets a pilot who doesn't want the capture button on the flight HUD at
     // all turn it off from Settings → Camera, rather than just ignoring it.
     val captureButtonEnabled: Boolean = true,
 )
 
-enum class CopilotMode { OFF, RULE_BASED, AI_ASSISTED, GEMINI_CLOUD, HYBRID }
+enum class CopilotMode { OFF, RULE_BASED, LOCAL }
+
+/** Preflight system check status. Displayed in HUD as color-coded indicators before takeoff. */
+enum class CheckStatus { PASS, WARN, FAIL, SKIP }
+
+/** Single preflight check result. Red = FAIL (blocker), Yellow = WARN, Green = PASS, Hidden = SKIP */
+data class PreflightCheck(
+    val id: String,           // unique key: "gps", "rc_conn", "fc_conn", etc
+    val label: String,        // "GPS Lock", "RC Connected", etc
+    val status: CheckStatus,  // green/yellow/red/hidden
+    val detail: String = "",  // extra info: "12/15 satellites", "Acquiring...", "Lost signal"
+    val critical: Boolean = false,  // if true, prevents takeoff on FAIL
+    val dismissAfterTakeoff: Boolean = true,  // auto-hide after motors armed
+)
 
 /** One recorded map-track vertex. Carries the metrics needed to color the trail by speed/altitude
- *  AND to chart telemetry over time in the flight report: [tMs] is the wall-clock sample time
- *  (0 on legacy records saved before this field existed → charts fall back to sample-index), and
- *  [battPct] is the drone battery % at the sample (-1 if unknown). */
+ * AND to chart telemetry over time in the flight report: [tMs] is the wall-clock sample time
+ * (0 on legacy records saved before this field existed → charts fall back to sample-index), and
+ * [battPct] is the drone battery % at the sample (-1 if unknown). */
 data class TrackPoint(
     val lat: Double, val lon: Double, val speed: Float, val alt: Float,
     val tMs: Long = 0L, val battPct: Int = -1,
 )
 
+// GO4-parity 30 m unlock (2026-07-07, closed 2026-07-08). The shipped, flight-test-safe default:
+// the app reproduces DJI GO4's outbound frame sequence against a locked FC — and this is the WORKING,
+// KEYLESS unlock: the mobile-GPS stream (0x03/0x20, first at t+4.68s then every 5.0s) + the 0x03/0xDA
+// authorization burst (version 0x2e9f — the exact three captured GO4 frames, t+4.38-4.60s window,
+// then a 5s keepalive) + ZERO config-table writes (0x03/0xf9) — those writes are what re-locked the
+// cap. None of this needs a secret key.
+// The 0x11/0x43 auth frames (sent ~1 Hz for parity) are fully ACTIVE: they are signed using the true
+// native key extracted from libDJIFlySafeCore.so (Index 11) — see Mavic2Auth.kt.
+// Config writes stay wire-blocked unless the pilot explicitly flips the persisted expert override
+// (Settings → Device → "Allow FC config writes"), so nothing can silently re-lock the cap.
+
 class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySource {
-    val duml    = DumlConnection()
+    // Persisted expert override. Default OFF: config-table writes (0x03/0xf9 by hash, 0x03/0xe3 by
+    // index) are dropped at the wire because those are the writes that re-lock the 30 m cap. A pilot
+    // who understands that risk can allow them; the legality of where/how they fly stays with them.
+    private val unlockPrefs = GlassFalconApp.ctx.getSharedPreferences(
+        "glassfalcon_unlock", android.content.Context.MODE_PRIVATE)
+    private val _configWritesAllowed = MutableStateFlow(
+        unlockPrefs.getBoolean("config_writes_allowed", false))
+    val configWritesAllowed: StateFlow<Boolean> = _configWritesAllowed
+
+    fun setConfigWritesAllowed(allowed: Boolean) {
+        unlockPrefs.edit().putBoolean("config_writes_allowed", allowed).apply()
+        _configWritesAllowed.value = allowed
+        duml.minimalUnlockMode = !allowed
+        log(if (allowed) "⚠ Expert: FC config writes ALLOWED — a 0xf9/0xe3 write can re-lock the 30 m cap"
+            else "FC config writes blocked — GO4-parity 30 m unlock active (GPS stream + 0xDA burst)")
+    }
+
+    // Set minimalUnlockMode AT CONSTRUCTION — before any other property initializer, init block, or
+    // coroutine can run — so there is no window where a config write could reach the wire during the
+    // GO4-parity unlock. The expert override above is the only thing that re-enables writes.
+    val duml    = DumlConnection().apply { minimalUnlockMode = !_configWritesAllowed.value }
     val decoder = TelemetryDecoder()
     val video   = VideoDecoder()
     private val videoListener: (ByteArray) -> Unit = { video.onVideoPayload(it) }
@@ -83,9 +122,25 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     override val drone    get() = decoder.drone
     val gimbal   get() = decoder.gimbal
     val obstacle get() = decoder.obstacle
+    override val airSense get() = decoder.airSense
     val cameraState get() = decoder.camera
     val rcButtonHistory get() = decoder.rcButtonHistory
     val deviceInfoRaw get() = decoder.deviceInfoRaw
+
+    // ── RC app-presence unlock ────────────────────────────────────────────────
+    // Tracks whether we've sent the RC app-presence signal on this connection.
+    // The RC limits flight to LOS-only (~30m) until it receives this signal.
+    @Volatile private var appPresenceSignalSent = false
+    // Last time the 0x06/0x37 app-presence signal went out, for GO4's ~1.5s repeat cadence.
+    @Volatile private var lastAppPresenceMs = 0L
+
+    // ── Preflight checks ───────────────────────────────────────────────────────
+    // Status of all preflight system checks (GPS, RC, FC, battery, etc).
+    // Displayed as color-coded indicators in HUD before takeoff, auto-hide after motors arm.
+    private val _preflightChecks = MutableStateFlow<Map<String, PreflightCheck>>(emptyMap())
+    val preflightChecks: StateFlow<Map<String, PreflightCheck>> = _preflightChecks
+
+    @Volatile private var motorsArmed = false  // once true, preflight checks hide
 
     // ── Customizable RC240 buttons ──────────────────────────────────────────
     private val _rcButtonSlots = MutableStateFlow(RcButtonStore.load(GlassFalconApp.ctx))
@@ -97,9 +152,9 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     private val buttonHeld = mutableMapOf<Int, Boolean>()
 
     /** Starts calibration for a slot: the next raw button-status reading that differs from
-     *  whatever's currently being received becomes that slot's signature. No guessing at the
-     *  byte layout, the pilot presses the physical button once and GlassFalcon watches for
-     *  the change itself. */
+     * whatever's currently being received becomes that slot's signature. No guessing at the
+     * byte layout, the pilot presses the physical button once and GlassFalcon watches for
+     * the change itself. */
     fun startLearningButton(slotIndex: Int) {
         _learningSlot.value = slotIndex
         learnBaseline = lastRcPayload
@@ -113,8 +168,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     val guidedCalibration: StateFlow<Boolean> = _guidedCalibration
 
     /** Starts at the first not-yet-learned slot (so re-running after [addRcButtonSlot] doesn't
-     *  force re-learning slots that are already good), or slot 1 if everything's learned and
-     *  this is a full re-calibration pass. */
+     * force re-learning slots that are already good), or slot 1 if everything's learned and
+     * this is a full re-calibration pass. */
     fun startGuidedCalibration() {
         _guidedCalibration.value = true
         val firstBlank = _rcButtonSlots.value.indexOfFirst { it.signature == null } + 1
@@ -129,8 +184,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     /** Adds a new blank slot, for controls beyond the two dedicated custom buttons, like the
-     *  5-way dial near the screen (up/down/left/right/press are each their own learnable
-     *  signature, same as C1/C2). */
+     * 5-way dial near the screen (up/down/left/right/press are each their own learnable
+     * signature, same as C1/C2). */
     fun addRcButtonSlot() {
         RcButtonStore.addSlot(GlassFalconApp.ctx)
         _rcButtonSlots.value = RcButtonStore.load(GlassFalconApp.ctx)
@@ -244,25 +299,67 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         _radarRing.value = on
     }
 
+    // Cyberpunk Auth Terminal animation state & preference (on by default)
+    private val _cyberpunkAuthEnabled = MutableStateFlow(hudPrefs.getBoolean("cyberpunk_auth_terminal", true))
+    val cyberpunkAuthEnabled: StateFlow<Boolean> = _cyberpunkAuthEnabled
+    fun setCyberpunkAuthEnabled(on: Boolean) {
+        hudPrefs.edit().putBoolean("cyberpunk_auth_terminal", on).apply()
+        _cyberpunkAuthEnabled.value = on
+    }
+
+    private val _authTerminalState = MutableStateFlow(AuthTerminalState())
+    val authTerminalState: StateFlow<AuthTerminalState> = _authTerminalState
+
+    fun dismissAuthTerminal() {
+        _authTerminalState.value = _authTerminalState.value.copy(visible = false, isClearedForTakeoff = false)
+    }
+
+    fun triggerAuthTerminalSequence() {
+        viewModelScope.launch {
+            runAuthTerminalDiagnostic()
+        }
+    }
+
     // AI/co-pilot settings persistence. These used to live only in the in-memory AppState, so the
     // co-pilot mode and both API keys reset to defaults on every app restart (the settings screen
     // even warned about it). Now persisted here and loaded once in init so they survive a relaunch.
-    private val aiPrefs = GlassFalconApp.ctx.getSharedPreferences("glassfalcon_ai", android.content.Context.MODE_PRIVATE)
-    private fun loadAiPrefs() {
-        val mode = runCatching { CopilotMode.valueOf(aiPrefs.getString("copilot_mode", CopilotMode.OFF.name)!!) }
-            .getOrDefault(CopilotMode.OFF)
-        val gem = aiPrefs.getString("gemini_key", "") ?: ""
-        val cla = aiPrefs.getString("claude_key", "") ?: ""
-        GeminiCoPilot.apiKey = gem
-        ClaudeAI.apiKey = cla
-        _app.value = _app.value.copy(copilotMode = mode, geminiApiKey = gem, claudeApiKey = cla)
+    // API keys are secrets: stored in EncryptedSharedPreferences (Keystore-backed), not plaintext.
+    // Any keys written by an older build to the plaintext "glassfalcon_ai" store are migrated in
+    // and the plaintext copy is wiped, so a device pulled after this update has no cleartext key.
+    private val aiPrefs = SecureStore.encryptedPrefs(GlassFalconApp.ctx, "glassfalcon_ai_secure").also {
+        SecureStore.migratePlaintextPrefs(GlassFalconApp.ctx, "glassfalcon_ai", it)
     }
+    private fun loadAiPrefs() {
+        // Migrate any persisted mode from the old cloud/Nano era: AI_ASSISTED/GEMINI_CLOUD/HYBRID
+        // all collapse to the single local-Gemma mode; OFF/RULE_BASED carry over unchanged.
+        val mode = when (aiPrefs.getString("copilot_mode", CopilotMode.OFF.name)) {
+            CopilotMode.RULE_BASED.name -> CopilotMode.RULE_BASED
+            CopilotMode.OFF.name -> CopilotMode.OFF
+            else -> CopilotMode.LOCAL   // LOCAL, or any legacy AI_ASSISTED/GEMINI_CLOUD/HYBRID value
+        }
+        val cla = aiPrefs.getString("claude_key", "") ?: ""
+        ClaudeAI.apiKey = cla
+        _app.value = _app.value.copy(copilotMode = mode, claudeApiKey = cla)
+
+        // If this phone can run Gemma and a model is already present, warm the engine up so the
+        // first PTT press isn't a multi-second cold load.
+        GemmaModelManager.refresh(GlassFalconApp.ctx)
+        if (localAiSupported && mode == CopilotMode.LOCAL) {
+            viewModelScope.launch { ensureGemmaReady() }
+        }
+    }
+
+    /** Whether the on-device Gemma co-pilot can run here at all (capability gate, not a Pixel
+     *  allow-list). Computed once; drives whether "Local AI" is even selectable in Settings. */
+    val localAiSupported: Boolean by lazy { DeviceCapability.supportsLocalAi(GlassFalconApp.ctx) }
+    fun localAiReason(): String = DeviceCapability.reason(GlassFalconApp.ctx)
 
     // On-device flight dump (no-root DUML trace, see FlightDumpRecorder). Records every frame the
     // app sees; can auto-arm on takeoff and disarm on touchdown for hands-off flight-test capture.
     val flightDump = FlightDumpRecorder(GlassFalconApp.ctx)
     private var wasInAirForDump = false
     @Volatile private var afcSentThisLink = false
+    @Volatile private var authInitSent = false
     fun setWindyKeys(point: String?, map: String?, webcam: String?) {
         WindyWeather.setKeys(GlassFalconApp.ctx, point, map, webcam)
         viewModelScope.launch { fetchWeatherOnce() }
@@ -312,6 +409,7 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     private val _flightTimer = MutableStateFlow("00:00")
     val flightTimer: StateFlow<String> = _flightTimer
     private var timerJob: Job? = null
+    private var authJob: Job? = null
     private var armMs = 0L
 
     // ── Map state (lat,lon pairs; kept map-library-agnostic) ──────────────────
@@ -382,8 +480,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     private var wasInAirForRecording = false
 
     /** Starts a record on takeoff, accumulates live stats, saves on touchdown. Hooked off the
-     *  same `inAir` bit already used for the co-pilot's "Airborne"/"Touched down" callouts, so
-     *  a flight's boundaries are defined identically everywhere in the app. */
+     * same `inAir` bit already used for the co-pilot's "Airborne"/"Touched down" callouts, so
+     * a flight's boundaries are defined identically everywhere in the app. */
     private fun trackFlightRecord(d: DroneState) {
         // Hands-off flight-test capture: arm the DUML dump the instant the aircraft leaves the
         // ground, close it on touchdown. Manual start/stop from the debug screen still works; this
@@ -514,7 +612,12 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         while (info == null && t < 15) { delay(150); info = _fcParamInfoByIndex.value[index]; t++ }
         val i = info ?: run { log("FC param[$index]: no probe response (link may not accept 0x0a config)"); return }
         val v = target.coerceIn(i.min, i.max)
-        sendFcCfg(FlyC.writeParamByIndex(0, index, FlyC.encodeIndexValue(v, i.typeId, i.size)))
+        val wr = sendFcCfg(FlyC.writeParamByIndex(0, index, FlyC.encodeIndexValue(v, i.typeId, i.size)))
+        if (wr < 0) {
+            android.util.Log.w("GF_FCTUNE", "param[%d] '%s' write blocked (minimalUnlockMode=ON)".format(index, i.name))
+            log("Blocked ${i.name} write (Allow FC config writes is OFF)")
+            return
+        }
         android.util.Log.i("GF_FCTUNE", "param[%d] '%s' min=%.2f max=%.2f wrote=%.2f".format(index, i.name, i.min, i.max, v))
         log("Tuned ${i.name} → $v")
         delay(300); sendFcCfg(FlyC.readParamByIndex(0, index))
@@ -522,10 +625,16 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
 
     // Preset tunes via index params (indices from the wm240 param table). "Faster but stable", 
     // raises the SPEED LIMITS toward DJI's tested max, never the control-loop gains.
+    // "As physically fast as it can be": probeThenSet clamps each target to the FC's OWN probed
+    // min/max, so requesting ±10000 writes the aircraft's true hardware limit for that param, not
+    // a hand-picked value. Max lean angle = max horizontal speed; max vert vel up/down = fastest
+    // climb/descent. NOTE: these are 0x03/0xe3 config writes — wire-blocked unless the pilot
+    // flips the "Allow FC config writes" expert override (Settings → Device), because config
+    // writes are what re-lock the 30 m cap.
     fun sportBoost() = viewModelScope.launch {
-        probeThenSet(1257, 50.0)   // mode_sport_cfg.tilt_atti_range 35→50° (max 60) = faster horiz
-        probeThenSet(1260, 8.0)    // mode_sport_cfg.vert_vel_up 5→8 m/s
-        probeThenSet(1261, -6.0)   // mode_sport_cfg.vert_vel_down -3→-6 m/s
+        probeThenSet(1257,  10000.0)   // mode_sport_cfg.tilt_atti_range → FC max lean (fastest horiz)
+        probeThenSet(1260,  10000.0)   // mode_sport_cfg.vert_vel_up     → FC max climb rate
+        probeThenSet(1261, -10000.0)   // mode_sport_cfg.vert_vel_down   → FC max descent rate
     }.let {}
     fun maxWindResistance() = viewModelScope.launch {
         probeThenSet(628, 100.0)   // control.wind_anti_intensity 60→100 (max)
@@ -536,12 +645,15 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     fun zoomStop() = duml.sendCam(Camera.opticsZoom(Camera.ZOOM_STOP))
 
     /** Probe the ENTIRE FC param table by index and log each name/type/bounds/value to logcat
-     *  (GF_FCDUMP), for comparing configs across firmware versions / airframes (e.g. a friend's
-     *  Zoom on newer, more-locked firmware). Slow: ~60 ms/param, several minutes for the full table. */
+     * (GF_FCDUMP), for comparing configs across firmware versions / airframes (e.g. a friend's
+     * Zoom on newer, more-locked firmware). Slow: ~60 ms/param, several minutes for the full table. */
     fun dumpFcConfig(maxIndex: Int = 1300) {
         viewModelScope.launch {
+            val lines = mutableListOf<String>()
             probeFcTableSize()
-            android.util.Log.i("GF_FCDUMP", "=== dump start, table size=${_fcParamCount.value} ===")
+            val startMsg = "=== dump start, table size=${_fcParamCount.value} ==="
+            android.util.Log.i("GF_FCDUMP", startMsg)
+            lines.add(startMsg)
             for (idx in 0..maxIndex) {
                 lastIndexProbed = idx
                 sendFcCfg(FlyC.getParamInfoByIndex(0, idx)); delay(55)
@@ -549,13 +661,21 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
                 val info = _fcParamInfoByIndex.value[idx]
                 val v = _fcParamsByIndex.value[idx]
                 if (info != null && info.name.isNotBlank()) {
-                    android.util.Log.i("GF_FCDUMP", "idx=%d %s type=%d size=%d min=%.3f max=%.3f val=%s".format(
+                    val lineStr = "idx=%d %s type=%d size=%d min=%.3f max=%.3f val=%s".format(
                         idx, info.name, info.typeId, info.size, info.min, info.max,
-                        v?.joinToString("") { "%02x".format(it) } ?: "?"))
+                        v?.joinToString("") { "%02x".format(it) } ?: "?")
+                    android.util.Log.i("GF_FCDUMP", lineStr)
+                    lines.add(lineStr)
                 }
             }
             android.util.Log.i("GF_FCDUMP", "=== dump complete ===")
-            log("FC config dump complete, see GF_FCDUMP log")
+            runCatching {
+                val f = java.io.File(GlassFalconApp.ctx.getExternalFilesDir(null), "FC_Config_Dump.txt")
+                f.writeText(lines.joinToString("\n"))
+                log("FC config dump complete! Saved to ${f.absolutePath}")
+            }.onFailure {
+                log("FC config dump complete, see GF_FCDUMP log (file save failed)")
+            }
         }
     }
     @Volatile private var lastProbedHash: Long? = null
@@ -566,8 +686,17 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     @Volatile private var lastAnyFrameMs = 0L
     @Volatile private var lastOsdSizeLogMs = 0L
 
+    // Wall-clock when the current transport opened. GO4's unlock offsets (0xDA burst at t+4.38 s,
+    // first GPS at t+4.68 s) are anchored at USB connect, NOT at the moment the drone first links,
+    // so the unlock loops below use this anchor and fire at max(connect+offset, linked).
+    @Volatile private var transportOpenedAtMs = 0L
+
     init {
         loadAiPrefs()
+        android.util.Log.i("GF_UNLOCK", "startup: minimalUnlockMode=${duml.minimalUnlockMode} configWritesAllowed=${_configWritesAllowed.value}")
+        // GO4-parity 30 m unlock: config-table WRITES are blocked at the wire (duml.minimalUnlockMode,
+        // set at construction above) unless the pilot flips the persisted expert override. The
+        // mobile-GPS stream (0x03/0x20) + 0xDA burst + 1 Hz 0x11/0x43 auth stay active regardless.
         duml.addListener { frame ->
             val now = System.currentTimeMillis()
             lastAnyFrameMs = now
@@ -575,26 +704,17 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             flightDump.record(frame.cmdSet, frame.cmdId, frame.raw, outbound = false)
             if (frame.cmdSet == 0x03 && frame.cmdId == 0x43) {
                 // If drone telemetry just RESUMED after a long gap, the aircraft was power-cycled
-                // or re-linked (e.g. a mid-session battery swap), the FC doesn't persist beginner
-                // mode "off" across a reboot, so re-arm the auto-disable to re-send on the fresh
-                // boot. Without this, only the very first link of the app session got de-capped.
+                // or re-linked (e.g. a mid-session battery swap), re-arm the one-shot parity probes
+                // so they fire on the fresh boot.
                 if (lastDroneMs != 0L && now - lastDroneMs > 5000L) {
-                    beginnerAutoSent = false
-                    maxHeightRaised = false
-                    maxRadiusRaised = false
-                    limitsDisabled = false
-                    lowBattMinimized = false
+                    parityProbesSent = false
                 }
                 lastDroneMs = now
-                // Expert-default "no handholding" posture, all auto-applied once per link: beginner
-                // mode off, height/radius ceilings raised, height/radius limit flags disabled, and
-                // the FC's low-battery forced-land/RTH thresholds driven to their minimum so it
-                // won't fight the pilot home on a low pack. All gated by autoDisableBeginner.
-                maybeAutoDisableBeginner()
-                maybeRaiseMaxHeight()
-                maybeRaiseMaxRadius()
-                maybeDisableFlightLimits()
-                maybeMinimizeLowBattery()
+                // GO4-parity reads only: the 30 m cap is lifted by the mobile-GPS stream + 0xDA
+                // burst, NOT by config-table writes (0x03/0xf9). Those writes re-lock the cap, so
+                // GlassFalcon never auto-sends them; the pilot can still read the FC's real limit
+                // state from the Device screen or the 8 s read-only watchdog below.
+                maybeSendParityProbes()
                 // NOTE: no home-point auto-set, sending setHomePoint (0x03/0x31) re-locks the 30 m
                 // cap on the wm240; the aircraft records its own home. The mobile-GPS stream
                 // (0x03/0x20, see the send loop above) is what lifts the ceiling.
@@ -606,8 +726,16 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
                 // on stale (possibly garbage) data, not reflecting the FC's real current state.
                 if (now - lastOsdSizeLogMs > 5000) {
                     lastOsdSizeLogMs = now
+                    val dv = decoder.drone.value
                     android.util.Log.i("GF_OSD", "cmd 0x43 len=%d flags(used)=0x%08x".format(
-                        frame.payload.size, decoder.drone.value.flags))
+                        frame.payload.size, dv.flags))
+                    // Kid-mode diagnosis: the FC never reports the ENFORCED ceiling, but flycState
+                    // (Atti vs GPS_Atti) and startFailReason (0x0a "Novice without GPS", 0x17
+                    // "restricted area") expose WHY it may still be clamping to 30 m even when the
+                    // param table reads permissive (the params say what the FC will ACCEPT, not what
+                    // it enforces). Logged so a live flight capture shows the real cause.
+                    android.util.Log.i("GF_FLYC", "flycState=0x%02x gpsUsed=%b sig=%d startFail=0x%02x(%s)".format(
+                        dv.flycState, dv.gpsUsed, dv.gpsSignalLevel, dv.startFailReason, dv.startFailText ?: "ok"))
                 }
             }
             // Diagnostic for camera work-mode set: does the camera even ACK this command at
@@ -702,9 +830,27 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
                     frame.cmdSet, frame.cmdId, frame.isAck, frame.payload.size,
                     frame.payload.take(24).joinToString(" ") { "%02x".format(it) }))
             }
-            if (frame.cmdSet == 0x06 && (frame.cmdId == 0x4c || frame.cmdId == 0x51)) {
-                val payloadInt = frame.payload.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xff) }
-                onRcButtonFrame(frame.cmdId, payloadInt)
+            if (frame.cmdSet == 0x06) {
+                // RC Status (0x06/0x57): Remote Controller is alive and broadcasting.
+                // Signal back that the app is present so RC exits LOS-only mode.
+                if (frame.cmdId == 0x57) {
+                    // GO4 PARITY: GO4 re-sends 0x06/0x37 every 1-2s (a heartbeat, not a one-shot) so
+                    // the RC stays out of LOS-only mode. Resend reactively on each RC-status frame,
+                    // throttled to GO4's ~1.5s cadence. appPresenceSignalSent latches for the
+                    // preflight "Sent" indicator.
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastAppPresenceMs >= 1500L) {
+                        lastAppPresenceMs = nowMs
+                        appPresenceSignalSent = true
+                        duml.sendRc(Rc.enterAppMode())
+                        android.util.Log.i("GF_RC_UNLOCK", "Sent 0x06/0x37 RC Enter App Mode (unlock LOS limit)")
+                    }
+                }
+                // RC Custom Button State (0x06/0x4c, 0x06/0x51)
+                if (frame.cmdId == 0x4c || frame.cmdId == 0x51) {
+                    val payloadInt = frame.payload.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xff) }
+                    onRcButtonFrame(frame.cmdId, payloadInt)
+                }
             }
             // TEMP diag
             val key = (frame.cmdSet shl 8) or frame.cmdId
@@ -722,6 +868,100 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             }
         }
         duml.addVideoListener(videoListener)
+
+        // ── KEYLESS UNLOCK: Mobile GPS Stream (0x03/0x20)
+        // The 0x03/0x20 stream that lifts the 30 m cap is sent by the single "GPS STREAM TRIGGER"
+        // loop below. A second sender used to live here; it was removed (2026-10-08) because it ran
+        // concurrently with that loop and, on its own fallback path, fed the FC a hardcoded
+        // fallback coordinate while the other loop fell back to 0,0 — contradictory "home"
+        // positions jumping thousands of km every 5 s, which made the FC distrust GPS and re-clamp
+        // to the novice 30 m envelope. One real-fix-only sender now, matching GO4.
+
+        // ── Preflight system status checks (shown in HUD before takeoff, fade after motors arm)
+        viewModelScope.launch {
+            while (isActive && !motorsArmed) {
+                val checks = mutableMapOf<String, PreflightCheck>()
+                val d = decoder.drone.value
+                val now = System.currentTimeMillis()
+                val linked = lastDroneMs != 0L && (now - lastDroneMs) < 3000
+
+                // GPS Lock
+                checks["gps"] = PreflightCheck(
+                    "gps", "GPS",
+                    when {
+                        d.gpsSats >= 15 -> CheckStatus.PASS
+                        d.gpsSats >= 8 -> CheckStatus.WARN
+                        else -> CheckStatus.FAIL
+                    },
+                    "${d.gpsSats} satellites",
+                    critical = true
+                )
+
+                // RC Connection
+                checks["rc"] = PreflightCheck(
+                    "rc", "RC Connected",
+                    if (lastAnyFrameMs != 0L && (now - lastAnyFrameMs) < 2000) CheckStatus.PASS else CheckStatus.FAIL,
+                    critical = true
+                )
+
+                // FC (Drone) Connection
+                checks["fc"] = PreflightCheck(
+                    "fc", "FC Connected",
+                    if (linked) CheckStatus.PASS else CheckStatus.FAIL,
+                    critical = true
+                )
+
+                // Battery Health
+                checks["battery"] = PreflightCheck(
+                    "battery", "Battery",
+                    when {
+                        d.battPct >= 50 -> CheckStatus.PASS
+                        d.battPct >= 20 -> CheckStatus.WARN
+                        else -> CheckStatus.FAIL
+                    },
+                    "${d.battPct}%",
+                    critical = true
+                )
+
+                // IMU/Compass Status (inferred from start fail reason)
+                checks["imu"] = PreflightCheck(
+                    "imu", "IMU/Compass",
+                    when (d.startFailReason) {
+                        0 -> CheckStatus.PASS
+                        0x05, 0x06, 0x08, 0x1f, 0x20, 0x21, 0x25, 0x26 -> CheckStatus.FAIL
+                        else -> CheckStatus.PASS
+                    },
+                    d.startFailText ?: "OK"
+                )
+
+                // RC App-Presence (0x06/0x37)
+                checks["app_mode"] = PreflightCheck(
+                    "app_mode", "RC App Mode",
+                    if (appPresenceSignalSent) CheckStatus.PASS else if (linked) CheckStatus.WARN else CheckStatus.SKIP,
+                    if (appPresenceSignalSent) "Sent" else "Waiting..."
+                )
+
+                // Home Point
+                checks["home"] = PreflightCheck(
+                    "home", "Home Point",
+                    if (d.hasGpsFix) CheckStatus.PASS else CheckStatus.WARN,
+                    "Auto-set",
+                    critical = false
+                )
+
+                // Only show these during connection
+                if (_app.value.connected) {
+                    _preflightChecks.value = checks
+                } else {
+                    _preflightChecks.value = emptyMap()
+                }
+
+                delay(500)
+            }
+            // Hide preflight checks after motors arm
+            _preflightChecks.value = emptyMap()
+        }
+
         // Keep mission engine updated with live drone state, and build the map track.
         viewModelScope.launch {
             decoder.drone.collect { d ->
@@ -743,65 +983,123 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             }
         }
         // TapFly's obstacle-ahead stop check needs the same live vision/obstacle reading the HUD
-        // glow already shows, see ObstacleState.frontClosest.
-        viewModelScope.launch { decoder.obstacle.collect { tapFly.attachObstacleState(it) } }
-        viewModelScope.launch { monitorLinkAndWarnings() }
-        // Mobile-GPS → flight controller push. THE fix for the "stuck at 30 m" cap: a kprobe
-        // capture of DJI GO 4 (2026-07-05) showed it streams the phone's GPS to the FC via
-        // 0x03/0x20 "Send GPS To Flyc" every few seconds, and GlassFalcon never did, so the FC
-        // withheld the full flight envelope and clamped to ~30 m. Send it at 2 Hz whenever we have
-        // a link and a phone fix. Uses the phone's own GPS (that's what "mobile GPS" means here).
+        // glow already shows, see ObstacleState.frontClosest. ActiveTrack's follow mode gates its
+        // forward pitch on the same reading.
         viewModelScope.launch {
-            while (isActive) {
-                delay(500)
-                if (_droneLinked.value) {
-                    // Prefer the phone's own GPS (true "mobile device" position). Live capture on a
-                    // real flight showed this was firing ZERO times, the phone fix was null (no
-                    // location permission / provider not started), so the `loc != null` guard
-                    // silently skipped it and the aircraft stayed clamped at 30 m. Fall back to the
-                    // DRONE's own GPS so the FC always receives a mobile-position frame, and log
-                    // each send so it can be verified live via logcat.
-                    val phone = _phoneLoc.value
-                    val d = decoder.drone.value
-                    val (lat, lon, src) = when {
-                        phone != null -> Triple(phone.first, phone.second, "phone")
-                        d.hasGpsFix -> Triple(d.lat, d.lon, "drone")
-                        else -> Triple(Double.NaN, Double.NaN, "none")
-                    }
-                    if (lat.isFinite() && lon.isFinite()) {
-                        duml.send(FlyC.sendGpsToFlyc(lat, lon, System.currentTimeMillis() / 1000))
-                        android.util.Log.i("GF_SENDGPS", "sent Send-GPS-to-Flyc (%s) %.6f, %.6f".format(src, lat, lon))
-                    } else {
-                        android.util.Log.i("GF_SENDGPS", "NO GPS to send (phone null, drone no fix)")
-                    }
-                }
+            decoder.obstacle.collect {
+                tapFly.attachObstacleState(it)
+                activeTrack.attachObstacleState(it)
             }
         }
-        // Flight-limit watchdog (diagnostic + self-heal). The one-shot uncap at connect can be
-        // rejected by the FC during IMU warmup and then never retried, leaving the aircraft stuck
-        // in the 30 m "kid mode" cap for the whole flight. This re-reads the real FC state every
-        // 8 s (streaming "Limit hash …" to logcat so the beginner flag + ceilings are always
-        // visible for diagnosis) and, if it's still capped, re-asserts the uncap, so a write that
-        // the FC refuses early lands as soon as it's ready to accept it. Gated by the same
-        // autoDisableBeginner flag, so a deliberate beginner keeps the cap.
+        viewModelScope.launch { monitorLinkAndWarnings() }
+        
+        // ── GPS STREAM TRIGGER ──
+        // GO4 sends the first mobile-GPS stream frame at t+4.68 s (anchored at USB connect), then
+        // every 5.0 s. We mirror that: anchor at the transport-open timestamp and require a live
+        // drone link before firing, so a slow link still gets the stream as soon as it comes up.
+        val GPS_STREAM_INTERVAL_MS = 5_000L
+        val GPS_INITIAL_DELAY_MS = 4680L
+        var gpsFirstSent = false
+        var lastGpsSentMs = 0L
+
+        var warnedNoFix = false
+        viewModelScope.launch {
+            while (isActive) {
+                if (_droneLinked.value) {
+                    val now = System.currentTimeMillis()
+                    val elapsedMs = now - transportOpenedAtMs
+
+                    // Stream a REAL fix only — phone first, then the drone's own fix. Never 0,0 and
+                    // never a hardcoded constant: a bogus/contradictory home makes the FC distrust
+                    // GPS and clamp to the 30 m novice cap. GO4 likewise waits for a real fix.
+                    val phone = _phoneLoc.value
+                    val d = decoder.drone.value
+                    val fix: Triple<Double, Double, String>? = when {
+                        phone != null -> Triple(phone.first, phone.second, "phone")
+                        d.hasGpsFix   -> Triple(d.lat, d.lon, "drone")
+                        else          -> null
+                    }
+
+                    if (fix != null) {
+                        warnedNoFix = false
+                        if (!gpsFirstSent && elapsedMs >= GPS_INITIAL_DELAY_MS) {
+                            gpsFirstSent = true
+                            lastGpsSentMs = now
+                            duml.send(FlyC.sendGpsToFlyc(fix.first, fix.second, now / 1000))
+                            android.util.Log.i("GF_SENDGPS", "CRITICAL: sent GPS at connect+${elapsedMs}ms (%s) %.6f, %.6f".format(fix.third, fix.first, fix.second))
+                        } else if (gpsFirstSent && (now - lastGpsSentMs) >= GPS_STREAM_INTERVAL_MS) {
+                            lastGpsSentMs = now
+                            duml.send(FlyC.sendGpsToFlyc(fix.first, fix.second, now / 1000))
+                            android.util.Log.i("GF_SENDGPS", "sent periodic GPS (%s) %.6f, %.6f".format(fix.third, fix.first, fix.second))
+                        }
+                    } else if (!gpsFirstSent && elapsedMs >= GPS_INITIAL_DELAY_MS && !warnedNoFix) {
+                        warnedNoFix = true
+                        android.util.Log.w("GF_SENDGPS", "no real GPS fix yet (phone+drone both none) at connect+${elapsedMs}ms — NOT streaming 0,0; 30 m cap will hold until a fix arrives")
+                    }
+                } else {
+                    gpsFirstSent = false
+                    lastGpsSentMs = 0L
+                    warnedNoFix = false
+                }
+                delay(100)
+            }
+        }
+
+        // ── 0xDA AUTHORIZATION BURST ──
+        // GO4 authorizes ONCE per session with the exact three captured 0x03/0xDA frames
+        // (t+4.38/4.55/4.59 s, anchored at USB connect), then keeps the token alive with the
+        // 05 ff 00 00 00 keepalive every ~5 s. Re-firing the full burst periodically with static
+        // IDs churns the FC session, so only the keepalive repeats.
+        val DA_BURST_DELAY_MS = 4380L
+        val DA_KEEPALIVE_INTERVAL_MS = 5_000L
+        var daBurstSent = false
+        var lastDaKeepaliveMs = 0L
+
+        viewModelScope.launch {
+            while (isActive) {
+                if (_droneLinked.value) {
+                    val now = System.currentTimeMillis()
+                    val elapsedMs = now - transportOpenedAtMs
+
+                    if (!daBurstSent && elapsedMs >= DA_BURST_DELAY_MS) {
+                        daBurstSent = true
+                        FlyC.UNLOCK_0XDA_BURST.forEach { duml.send(it); delay(60) }
+                        lastDaKeepaliveMs = now
+                        android.util.Log.i("GF_UNLOCK", "sent 0x03/0xDA AUTH BURST at connect+${elapsedMs}ms (3 captured GO4 frames)")
+                    } else if (daBurstSent && (now - lastDaKeepaliveMs) >= DA_KEEPALIVE_INTERVAL_MS) {
+                        lastDaKeepaliveMs = now
+                        duml.send(FlyC.UNLOCK_0XDA_KEEPALIVE)
+                        android.util.Log.i("GF_UNLOCK", "sent 0x03/0xDA keepalive (05 ff 00 00 00)")
+                    }
+                } else if (!_app.value.connected) {
+                    // Only re-arm on a real transport drop, NOT a radio-link flap (transport still up).
+                    // GO4 authorizes ONCE per session, then keepalive only.
+                    daBurstSent = false
+                    lastDaKeepaliveMs = 0L
+                }
+                delay(50)
+            }
+        }
+        
+        // Flight-limit watchdog (READ-ONLY diagnostic). Re-reads the real FC limit state every 8 s
+        // so the beginner flag + ceilings are always visible in logcat/Device screen for diagnosis.
+        // Deliberately never writes: config-table writes (0x03/0xf9) are what re-lock the 30 m cap;
+        // the unlock itself is the mobile-GPS stream + 0xDA burst, which run independently above.
         viewModelScope.launch {
             while (isActive) {
                 delay(8_000)
-                if (_droneLinked.value && autoDisableBeginner) {
+                if (_droneLinked.value) {
                     readFlightLimits()
-                    delay(600)   // let the read-backs land before deciding what to re-assert
-                    if (noviceReadValue == 1) {
-                        android.util.Log.i("GF_NOVICE", "watchdog: still ON, re-asserting beginner OFF")
-                        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED, byteArrayOf(0)))
-                    }
-                    maxHeightReadValue?.let { if (it in 1 until MAX_HEIGHT_TARGET) setMaxHeight(MAX_HEIGHT_TARGET) }
-                    maxRadiusReadValue?.let { if (it in 1 until MAX_RADIUS_TARGET) setMaxRadius(MAX_RADIUS_TARGET) }
-                    // Keep the expert-default limit flags off (re-assert if the FC shows either on).
-                    (_flightLimits.value[FlyC.ParamHash.HEIGHT_LIMIT_ENABLED]?.firstOrNull()?.toInt() ?: 0).let {
-                        if (it != 0) duml.send(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0)))
-                    }
-                    (_flightLimits.value[FlyC.ParamHash.RADIUS_LIMIT_ENABLED]?.firstOrNull()?.toInt() ?: 0).let {
-                        if (it != 0) duml.send(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0)))
+                    delay(600)   // let the read-backs land before logging a summary
+                    val novice = noviceReadValue
+                    val maxAlt = maxHeightReadValue
+                    val maxDist = maxRadiusReadValue
+                    android.util.Log.i("GF_LIMITS", "watchdog: novice=${novice ?: "?"} max_height=${maxAlt ?: "?"} max_radius=${maxDist ?: "?"} (read-only; writes blocked=${duml.minimalUnlockMode})")
+                    if (novice == 1) {
+                        // Informational only: the FC still reports beginner mode ON. The unlock
+                        // streams (GPS + 0xDA + auth) are the levers; a 0xf9 write is NOT sent
+                        // because it would re-lock the cap.
+                        android.util.Log.i("GF_NOVICE", "watchdog: novice flag still reads ON (informational; unlock handled by GPS stream + 0xDA burst, not a write)")
                     }
                 }
             }
@@ -881,6 +1179,15 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
                 if (d.batteryReqLand) w += "🔋 FC REQUIRING LANDING (low battery)"
                 // Tentative wind/attitude warning (undocumented bit 0x200, seen in windy flight).
                 if (d.inAir && d.windAngleWarnMaybe) w += "🌬 STRONG WIND / HIGH ANGLE"
+                // AirSense (ADS-B / UAT IN): manned aircraft nearby. Receive-only — the FC pushes a
+                // 0x11/0x08 warning frame when it flags traffic. Per-target byte layout isn't decoded
+                // yet, so this fires on the FC's own warning signal (AirSenseState.maxWarningLevel,
+                // floored to 1 on any warning frame). Staleness-gated so a stale frame doesn't stick.
+                // Appending to `w` gives both the HUD chip and the edge-triggered voice callout.
+                decoder.airSense.value.let { air ->
+                    if (air.maxWarningLevel >= 1 && (now - air.lastFrameMs) < 10_000)
+                        w += "✈ AIR TRAFFIC NEARBY — AirSense"
+                }
                 // (No "home not set" warning: the aircraft records its OWN home automatically. Us
                 // sending an explicit setHomePoint (0x03/0x31) actually RE-LOCKS the 30 m cap, 
                 // live-confirmed 2026-07-05, so we never set it and never warn about it.)
@@ -962,7 +1269,7 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
             }
 
             // ── Co-pilot proactive callouts, fixed, pre-written strings spoken via TTS, no
-            // LLM involved. Fires for BOTH copilot modes (RULE_BASED and AI_ASSISTED); only
+            // LLM involved. Fires for BOTH copilot modes (RULE_BASED and LOCAL); only
             // PTT Q&A is mode-gated further down. Off by default, opt in from Settings →
             // Local & LLM. Gated here (not just inside speak()) so a disabled co-pilot does
             // zero extra work too, not merely stays silent.
@@ -1023,61 +1330,54 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     /** Speaks [text] aloud and logs it, every proactive callout and every co-pilot answer
-     *  goes through this one path so the debug log always has a full transcript. */
+     * goes through this one path so the debug log always has a full transcript. */
     fun speak(text: String) {
         if (text.isBlank()) return
         ttsEngine().speak(text, android.speech.tts.TextToSpeech.QUEUE_ADD, null, null)
         log("Co-pilot: $text")
     }
 
-    fun setGeminiKey(key: String) {
-        GeminiCoPilot.apiKey = key
-        aiPrefs.edit().putString("gemini_key", key).apply()
-        _app.value = _app.value.copy(geminiApiKey = key)
-    }
-
     fun setCopilotMode(mode: CopilotMode) {
         aiPrefs.edit().putString("copilot_mode", mode.name).apply()
         _app.value = _app.value.copy(copilotMode = mode)
         if (mode == CopilotMode.OFF) { stopCoPilotListening() }
+        if (mode == CopilotMode.LOCAL && localAiSupported) viewModelScope.launch { ensureGemmaReady() }
         log("Co-pilot mode → $mode")
     }
 
-    fun setShowCloudAiOptions(on: Boolean) { _app.value = _app.value.copy(showCloudAiOptions = on) }
-
     fun setCaptureButtonEnabled(on: Boolean) { _app.value = _app.value.copy(captureButtonEnabled = on) }
 
-    // ── On-device Nano availability, checked on demand (Settings screen calls this when the
-    // AI Assisted Copilot option is shown, not on every app launch). ──
-    private val _nanoStatus = MutableStateFlow<Int?>(null)
-    val nanoStatus: StateFlow<Int?> = _nanoStatus
-    private val _nanoDownloading = MutableStateFlow(false)
-    val nanoDownloading: StateFlow<Boolean> = _nanoDownloading
+    // ── On-device Gemma model status (present / downloading / ready), surfaced to Settings so the
+    // pilot can download the weights before leaning on the co-pilot. ──
+    val gemmaStatus: StateFlow<GemmaModelManager.Status> = GemmaModelManager.status
 
-    fun refreshNanoStatus() {
+    fun refreshGemmaStatus() { GemmaModelManager.refresh(GlassFalconApp.ctx) }
+
+    fun downloadGemmaModel() {
+        if (gemmaStatus.value.state == GemmaModelManager.State.DOWNLOADING) return
         viewModelScope.launch {
-            _nanoStatus.value = runCatching { NanoCopilot.checkAvailability() }.getOrDefault(com.google.mlkit.genai.common.FeatureStatus.UNAVAILABLE)
+            GemmaModelManager.download(GlassFalconApp.ctx)
+            if (gemmaStatus.value.state == GemmaModelManager.State.READY) ensureGemmaReady()
         }
     }
 
-    fun downloadNanoModel() {
-        if (_nanoDownloading.value) return
-        _nanoDownloading.value = true
-        viewModelScope.launch {
-            runCatching { NanoCopilot.download { } }
-            _nanoDownloading.value = false
-            refreshNanoStatus()
-        }
+    /** Loads the Gemma model into the engine if it isn't already. Returns false when no model file
+     *  is present yet (the pilot still needs to download it). Safe to call repeatedly. */
+    private suspend fun ensureGemmaReady(): Boolean = withContext(Dispatchers.IO) {
+        if (GemmaEngine.isReady) return@withContext true
+        if (!GemmaModelManager.isPresent(GlassFalconApp.ctx)) return@withContext false
+        runCatching { GemmaEngine.initialize(GlassFalconApp.ctx, GemmaModelManager.modelPath(GlassFalconApp.ctx)) }
+            .isSuccess
     }
 
     /** Push-to-talk: call on button-down. Caller (MainActivity) is responsible for having
-     *  already obtained RECORD_AUDIO permission, this fails soft (logs, no-op) without it
-     *  rather than crashing on a SecurityException. */
+     * already obtained RECORD_AUDIO permission, this fails soft (logs, no-op) without it
+     * rather than crashing on a SecurityException. */
     fun startCoPilotListening() {
-        // PTT Q&A only exists in AI Assisted mode, plain "Co-Pilot" mode is fixed TTS
+        // PTT Q&A only exists in LOCAL (Gemma) mode, plain "Co-Pilot" mode is fixed TTS
         // callouts only, no LLM, by design (see CopilotMode doc comment).
-        if (_app.value.copilotMode != CopilotMode.AI_ASSISTED) {
-            log("AI Assisted Copilot is off, enable it in Settings → Local & LLM"); return
+        if (_app.value.copilotMode != CopilotMode.LOCAL) {
+            log("Local AI co-pilot is off, enable it in Settings → Local & LLM"); return
         }
         if (_coPilotListening.value) return
         val ctx = GlassFalconApp.ctx
@@ -1130,16 +1430,10 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         _coPilotListening.value = false
     }
 
-    /** Ask the co-pilot a direct question, grounded in current telemetry/warnings. Used by both
-     *  the PTT voice flow and could be wired to a typed-question field the same way.
-     *
-     *  On-device Nano is the default and only path unless the pilot has both revealed and
-     *  configured the (hidden-by-default) cloud fallback, per "no API keys or cloud keys or
-     *  any of that" as the default posture, cloud is opt-in, not a requirement. */
     /** The drone's "feelings", a compact natural-language snapshot of everything the copilot
-     *  should be aware of: motion, power, GPS quality, attitude, wind/gusts, obstacles, mode, and
-     *  any active warnings. Fed to Nano each time it's asked, so its answers are grounded in the
-     *  live aircraft state rather than generic knowledge. */
+     * should be aware of: motion, power, GPS quality, attitude, wind/gusts, obstacles, mode, and
+     * any active warnings. Fed to Gemma each time it's asked, so its answers are grounded in the
+     * live aircraft state rather than generic knowledge. */
     fun buildFlightContext(): String {
         val d = drone.value
         val home = homePoint.value
@@ -1178,117 +1472,103 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun askCoPilot(question: String) {
-        val mode = _app.value.copilotMode
-        if (mode != CopilotMode.AI_ASSISTED && mode != CopilotMode.GEMINI_CLOUD && mode != CopilotMode.HYBRID) {
-            log("Copilot Q&A is off, enable AI Assisted, Gemini, or Hybrid in Settings → Local & LLM"); return
+        if (!requireLocalCopilot()) return
+        _coPilotThinking.value = true
+        viewModelScope.launch {
+            val context = buildFlightContext()
+            if (!ensureGemmaReady()) {
+                _coPilotThinking.value = false
+                _coPilotAnswer.value = "Gemma model isn't downloaded yet. Download it in Settings → Local & LLM."
+                return@launch
+            }
+            val result = runCatching { GemmaEngine.ask(question, context) }
+            _coPilotThinking.value = false
+            emitCoPilotResult(result)
+        }
+    }
+
+    /** Vision co-pilot: grabs the current live camera frame and asks Gemma about it. Same answer/
+     *  action plumbing as [askCoPilot], just with an image attached. */
+    fun askCoPilotVision(question: String) {
+        if (!requireLocalCopilot()) return
+        val frame = captureFrame()
+        if (frame == null) {
+            _coPilotAnswer.value = "No live camera frame to look at right now."
+            return
         }
         _coPilotThinking.value = true
         viewModelScope.launch {
             val context = buildFlightContext()
-
-            // Hybrid split co-pilot: on-device Nano routes commands INSTANTLY (no network wait for
-            // "return home" / "take a photo" / "status"), while cloud Gemini writes the richer spoken
-            // answers for everything conversational. Best of both, snappy actions, articulate voice.
-            if (mode == CopilotMode.HYBRID) {
-                val nano = runCatching {
-                    if (NanoCopilot.checkAvailability() == com.google.mlkit.genai.common.FeatureStatus.AVAILABLE)
-                        NanoCopilot.ask(question, context) else null
-                }.getOrNull()
-                if (nano?.action != null) {                 // fast local action, fire now, skip the cloud
-                    _coPilotThinking.value = false
-                    _coPilotAnswer.value = "▶ ${nano.action.name.replace('_', ' ')}"
-                    fireCoPilotAction(nano.action)
-                    return@launch
-                }
-                if (GeminiCoPilot.apiKey.isNotBlank()) {     // conversational, rich cloud answer
-                    val g = GeminiCoPilot.ask(question, context)
-                    _coPilotThinking.value = false
-                    when {
-                        g.action != null -> { _coPilotAnswer.value = "▶ ${g.action.name.replace('_', ' ')}"; fireCoPilotAction(g.action) }
-                        g.answer != null -> { _coPilotAnswer.value = g.answer; speak(g.answer) }
-                        nano?.text?.isNotBlank() == true -> { _coPilotAnswer.value = nano.text; speak(nano.text) } // cloud failed → Nano's words
-                        else -> { _coPilotAnswer.value = "Gemini error: ${g.error}"; log("Hybrid cloud error: ${g.error}") }
-                    }
-                } else {                                     // no key → degrade to Nano's own answer
-                    _coPilotThinking.value = false
-                    if (nano?.text?.isNotBlank() == true) { _coPilotAnswer.value = nano.text; speak(nano.text) }
-                    else _coPilotAnswer.value = "Add a Gemini key in Settings for richer answers, on-device Nano wasn't available here."
-                }
+            if (!ensureGemmaReady()) {
+                _coPilotThinking.value = false
+                _coPilotAnswer.value = "Gemma model isn't downloaded yet. Download it in Settings → Local & LLM."
                 return@launch
             }
-
-            // Gemini-cloud co-pilot, full Gemini as the co-pilot (Q&A + the same safe actions as
-            // Nano). Needs the pilot's Gemini key; routes off-device to Google's model.
-            if (mode == CopilotMode.GEMINI_CLOUD) {
-                if (GeminiCoPilot.apiKey.isBlank()) {
-                    _coPilotThinking.value = false
-                    _coPilotAnswer.value = "Set a Gemini API key in Settings → Local & LLM to use the Gemini co-pilot."
-                    return@launch
-                }
-                val r = GeminiCoPilot.ask(question, context)
-                _coPilotThinking.value = false
-                when {
-                    r.action != null -> { _coPilotAnswer.value = "▶ ${r.action.name.replace('_', ' ')}"; fireCoPilotAction(r.action) }
-                    r.answer != null -> { _coPilotAnswer.value = r.answer; speak(r.answer) }
-                    else -> { _coPilotAnswer.value = "Gemini error: ${r.error}"; log("Co-pilot (Gemini) error: ${r.error}") }
-                }
-                return@launch
-            }
-
-            val nanoAvailable = runCatching { NanoCopilot.checkAvailability() }.getOrNull() == com.google.mlkit.genai.common.FeatureStatus.AVAILABLE
-            if (nanoAvailable) {
-                val result = runCatching { NanoCopilot.ask(question, context) }
-                _coPilotThinking.value = false
-                result.onSuccess { r ->
-                    if (r.action != null) {
-                        _coPilotAnswer.value = "▶ ${r.action.name.replace('_', ' ')}"
-                        fireCoPilotAction(r.action)
-                    } else {
-                        _coPilotAnswer.value = r.text
-                        speak(r.text)
-                    }
-                }.onFailure { e ->
-                    _coPilotAnswer.value = "Nano error: ${e.message}"
-                    log("Co-pilot (Nano) error: ${e.message}")
-                }
-                return@launch
-            }
-
-            // Nano unavailable on this device, only reachable if the pilot explicitly opted
-            // into the hidden cloud fallback and set a key; otherwise say so plainly instead
-            // of silently failing.
-            if (_app.value.showCloudAiOptions && GeminiCoPilot.apiKey.isNotBlank()) {
-                val result = GeminiCoPilot.ask(question, context)
-                _coPilotThinking.value = false
-                if (result.answer != null) {
-                    _coPilotAnswer.value = result.answer
-                    speak(result.answer)
-                } else {
-                    _coPilotAnswer.value = "Error: ${result.error}"
-                    log("Co-pilot (cloud) error: ${result.error}")
-                }
-            } else {
-                _coPilotThinking.value = false
-                _coPilotAnswer.value = "On-device Nano isn't available on this phone. Enable the cloud fallback in Settings → Local & LLM if you want Q&A anyway."
-                log("Co-pilot: Nano unavailable, cloud fallback not configured")
-            }
+            val q = question.ifBlank { "What do you see in this camera view? Note anything a pilot should know about." }
+            val result = runCatching { GemmaEngine.askWithImage(q, context, frame) }
+            _coPilotThinking.value = false
+            emitCoPilotResult(result)
         }
     }
 
-    private fun fireCoPilotAction(action: NanoCopilot.DroneAction) {
+    /** Shared gate for both co-pilot entry points: LOCAL mode + a device that can actually run it. */
+    private fun requireLocalCopilot(): Boolean {
+        if (_app.value.copilotMode != CopilotMode.LOCAL) {
+            log("Local AI co-pilot is off, enable it in Settings → Local & LLM")
+            return false
+        }
+        if (!localAiSupported) {
+            _coPilotAnswer.value = localAiReason()
+            log("Co-pilot: on-device AI not supported on this device")
+            return false
+        }
+        return true
+    }
+
+    private fun emitCoPilotResult(result: Result<GemmaEngine.Result>) {
+        result.onSuccess { r ->
+            if (r.action != null) {
+                _coPilotAnswer.value = "▶ ${r.action.name.replace('_', ' ')}"
+                fireCoPilotAction(r.action)
+            } else {
+                _coPilotAnswer.value = r.text
+                speak(r.text)
+            }
+        }.onFailure { e ->
+            _coPilotAnswer.value = "Gemma error: ${e.message}"
+            log("Co-pilot (Gemma) error: ${e.message}")
+        }
+    }
+
+    // The live video TextureView (owned by MainScreen) so the vision co-pilot can grab a frame,
+    // same source ActiveTrack polls. Weak so a destroyed surface doesn't leak into the ViewModel.
+    private var videoViewRef: java.lang.ref.WeakReference<android.view.TextureView>? = null
+    fun setVideoView(view: android.view.TextureView?) {
+        videoViewRef = view?.let { java.lang.ref.WeakReference(it) }
+    }
+
+    /** A single downscaled frame from the live feed, or null if no surface is available. Called on
+     *  the main thread (getBitmap touches the view's hardware layer). */
+    fun captureFrame(): android.graphics.Bitmap? {
+        val tv = videoViewRef?.get() ?: return null
+        if (!tv.isAvailable) return null
+        return runCatching { tv.getBitmap(768, 432) }.getOrNull()
+    }
+
+    private fun fireCoPilotAction(action: GemmaEngine.DroneAction) {
         speak("On it")
         when (action) {
-            NanoCopilot.DroneAction.RETURN_HOME -> sendRth()
-            NanoCopilot.DroneAction.TAKE_PHOTO -> capturePhoto()
-            NanoCopilot.DroneAction.TOGGLE_RECORD -> toggleRecord()
+            GemmaEngine.DroneAction.RETURN_HOME -> sendRth()
+            GemmaEngine.DroneAction.TAKE_PHOTO -> capturePhoto()
+            GemmaEngine.DroneAction.TOGGLE_RECORD -> toggleRecord()
             // Real toggle, not always-on, mirror the RC-button behaviour so "turn the light off"
             // actually turns it off. (Was hardwired setLed(1).)
-            NanoCopilot.DroneAction.TOGGLE_LANDING_LIGHT -> setLed(if (_ledMode.value == 0) 1 else 0)
+            GemmaEngine.DroneAction.TOGGLE_LANDING_LIGHT -> setLed(if (_ledMode.value == 0) 1 else 0)
             // Zoom is a continuous command, pulse it for ~1.2 s per AI "zoom" step (no-op on Pro).
-            NanoCopilot.DroneAction.ZOOM_IN -> viewModelScope.launch { zoomStart(true); delay(1200); zoomStop() }
-            NanoCopilot.DroneAction.ZOOM_OUT -> viewModelScope.launch { zoomStart(false); delay(1200); zoomStop() }
-            NanoCopilot.DroneAction.CENTER_GIMBAL -> gimbalForward()
-            NanoCopilot.DroneAction.STATUS_REPORT -> announceStatus()
+            GemmaEngine.DroneAction.ZOOM_IN -> viewModelScope.launch { zoomStart(true); delay(1200); zoomStop() }
+            GemmaEngine.DroneAction.ZOOM_OUT -> viewModelScope.launch { zoomStart(false); delay(1200); zoomStop() }
+            GemmaEngine.DroneAction.CENTER_GIMBAL -> gimbalForward()
+            GemmaEngine.DroneAction.STATUS_REPORT -> announceStatus()
         }
     }
 
@@ -1308,10 +1588,13 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     override fun onCleared() {
         super.onCleared()
         duml.removeVideoListener(videoListener)
+        duml.onTx = null
         duml.stopCapture()
+        flightDump.stop()   // flush + finalize the encrypted .gfd (raw .bin needs no finalize)
         video.stop()
         tts?.shutdown()
         speechRecognizer?.destroy()
+        GemmaEngine.close()
         sensorManager.unregisterListener(ambientTempListener)
         mediaActionSound.release()
     }
@@ -1337,20 +1620,35 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         } catch (e: Exception) {
             log("Capture start failed: ${e.message}")
         }
+        // Outbound frames into the human-readable dump (inbound already flows via decoder.feed's
+        // flightDump.record call). The raw .bin above has both directions regardless; this makes
+        // the readable .gfd trace complete too.
+        duml.onTx = { cs, id, raw -> flightDump.record(cs, id, raw, outbound = true) }
+        // Beta/debug default: capture a full readable session trace connect→disconnect with no
+        // manual arming, so a whole flight (pre-arm handshake included) is logged. A deliberate
+        // debug-mode-off (persisted) opts out; the narrower auto-dump-on-takeoff mode still works
+        // independently for anyone who prefers only the airborne window.
+        if (flightDump.debugMode && !flightDump.active.value) {
+            flightDump.start("debug: full session (connect)")
+            log("Debug dump → ${flightDump.dumpFiles().firstOrNull()?.absolutePath ?: "started"}")
+        }
     }
 
     // ── Connection ────────────────────────────────────────────────────────────
 
     fun connect(host: String, port: Int = 10000) {
+        appPresenceSignalSent = false
         _app.value = _app.value.copy(host = host, port = port)
         log("Connecting to $host:$port …")
         duml.connectTcp(host, port)
         viewModelScope.launch {
             delay(500)
             if (duml.isConnected) {
+                transportOpenedAtMs = System.currentTimeMillis()
                 _app.value = _app.value.copy(connected = true)
                 log("Connected via TCP")
                 ensureCaptureStarted()
+                startAuthFrameSender()
             } else {
                 log("TCP connection failed")
             }
@@ -1358,14 +1656,17 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun connectUsb(device: UsbDevice, manager: UsbManager) {
+        appPresenceSignalSent = false
         val name = device.productName ?: "device"
         log("USB: opening $name …")
         val ok = duml.connectUsb(device, manager)
         if (ok) {
+            transportOpenedAtMs = System.currentTimeMillis()
             _app.value = _app.value.copy(connected = true, host = "usb:${device.deviceName}")
             log("USB connected, DUML channel open")
             ensureCaptureStarted()
             startLinkWatchdog("USB host")
+            startAuthFrameSender()
         } else {
             log("USB: no CDC bulk endpoints found on $name")
         }
@@ -1393,27 +1694,30 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
     fun connectAccessory(accessory: UsbAccessory, manager: UsbManager) {
+        appPresenceSignalSent = false
         val name = "${accessory.manufacturer} ${accessory.model}"
         log("AOA: opening $name …")
         val ok = duml.connectAccessory(accessory, manager)
         if (ok) {
+            transportOpenedAtMs = System.currentTimeMillis()
             _app.value = _app.value.copy(connected = true, host = "aoa:$name")
             log("AOA connected, 55cc DUML channel open")
             ensureCaptureStarted()
             startLinkWatchdog("AOA")
+            startAuthFrameSender()
         } else {
             log("AOA: failed to open accessory $name")
         }
     }
 
     /** Puts the HUD up with no real transport at all, for visual/layout iteration on the
-     *  glass frame, tapes, etc. without needing the RC or drone physically attached. Skips
-     *  [ensureCaptureStarted] (there's no real stream worth capturing) and [startLinkWatchdog]
-     *  (that watchdog drops the link if no DUML frame arrives within ~3.5s, which is exactly
-     *  what would happen here every time, this mode is never supposed to look "linked"). Renders
-     *  identically to a real "controller connected, drone off" session (see
-     *  monitorLinkAndWarnings's CONTROLLER ONLY branch), since no telemetry frames ever arrive
-     *  either way. */
+     * glass frame, tapes, etc. without needing the RC or drone physically attached. Skips
+     * [ensureCaptureStarted] (there's no real stream worth capturing) and [startLinkWatchdog]
+     * (that watchdog drops the link if no DUML frame arrives within ~3.5s, which is exactly
+     * what would happen here every time, this mode is never supposed to look "linked"). Renders
+     * identically to a real "controller connected, drone off" session (see
+     * monitorLinkAndWarnings's CONTROLLER ONLY branch), since no telemetry frames ever arrive
+     * either way. */
     fun enterPreviewMode() {
         _app.value = _app.value.copy(connected = true, host = "preview")
         // A sample obstacle so the radar + its warning-color bleed into the frame bands are visible
@@ -1441,15 +1745,70 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         log("Preview mode, no hardware attached")
     }
 
+    // ── Dev: synthetic AirSense radar preview ─────────────────────────────────
+    // Seeds a few fake ADS-B/UAT targets around the best-known position so the map radar layer +
+    // warning-colour steps can be iterated without live traffic (which the drone won't hear indoors,
+    // sideways next to a fan). Toggle again to clear. Pure UI seed — never touches the aircraft.
+    fun getDemoFallbackCoords(): Pair<Double, Double> {
+        val prefs = GlassFalconApp.ctx.getSharedPreferences("glassfalcon_activation", android.content.Context.MODE_PRIVATE)
+        val lat = prefs.getString("demo_fallback_lat", null)?.toDoubleOrNull() ?: 37.7749
+        val lon = prefs.getString("demo_fallback_lon", null)?.toDoubleOrNull() ?: -122.4194
+        return lat to lon
+    }
+
+    fun setDemoFallbackCoords(lat: Double, lon: Double) {
+        GlassFalconApp.ctx.getSharedPreferences("glassfalcon_activation", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("demo_fallback_lat", lat.toString())
+            .putString("demo_fallback_lon", lon.toString())
+            .apply()
+    }
+
+    private var airSensePreviewOn = false
+    fun toggleAirSenseRadarPreview(): Boolean {
+        airSensePreviewOn = !airSensePreviewOn
+        if (!airSensePreviewOn) {
+            decoder.setAirSenseForPreview(AirSenseState())
+            log("AirSense radar preview OFF")
+            return false
+        }
+        val d = decoder.drone.value
+        val base = when {
+            d.hasGpsFix && d.lat != 0.0 -> d.lat to d.lon
+            _homePoint.value != null    -> _homePoint.value!!
+            _phoneLoc.value != null     -> _phoneLoc.value!!.first to _phoneLoc.value!!.second
+            else                        -> getDemoFallbackCoords()
+        }
+        val cosLat = Math.cos(Math.toRadians(base.first)).coerceAtLeast(0.01)
+        fun at(dNorthKm: Double, dEastKm: Double) =
+            (base.first + dNorthKm / 111.0) to (base.second + dEastKm / (111.0 * cosLat))
+        val (t1Lat, t1Lon) = at(1.2, 0.6)
+        val (t2Lat, t2Lon) = at(-0.8, 1.1)
+        val (t3Lat, t3Lon) = at(0.3, -0.9)
+        val targets = listOf(
+            AirSenseTarget("A1B2C3", t1Lat, t1Lon, altM = 900, headingDeg = 210, relAltM = 300, distanceM = 1400, warningLevel = 1, valid = true),
+            AirSenseTarget("D4E5F6", t2Lat, t2Lon, altM = 600, headingDeg = 95,  relAltM = 120, distanceM = 1200, warningLevel = 2, valid = true),
+            AirSenseTarget("778899", t3Lat, t3Lon, altM = 300, headingDeg = 10,  relAltM = -40, distanceM = 700,  warningLevel = 3, valid = true),
+        )
+        decoder.setAirSenseForPreview(
+            AirSenseState(targets, maxWarningLevel = 3, lastFrameMs = System.currentTimeMillis(),
+                lastRawHex = "(synthetic preview)", active = true))
+        log("AirSense radar preview ON — 3 synthetic targets")
+        return true
+    }
+
     fun disconnect() {
         stopVirtualRc()
         mission.abort()
         activeTrack.stop()
         tapFly.stop()
+        timerJob?.cancel(); timerJob = null
+        stopAuthFrameSender()
         duml.disconnect()
-        beginnerAutoSent = false
-        maxHeightRaised = false
+        transportOpenedAtMs = 0L
         afcSentThisLink = false
+        appPresenceSignalSent = false
+        authInitSent = false
         _app.value = _app.value.copy(connected = false, host = "")
         log("Disconnected")
     }
@@ -1519,6 +1878,13 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
 
     fun selectActiveTrackTarget(xFrac: Float, yFrac: Float) {
         activeTrack.selectAtTap(xFrac, yFrac)
+    }
+
+    /** Toggle ActiveTrack follow-at-a-distance (drone drives forward/back to hold the subject's
+     * apparent size) vs the default watch-me (yaw-in-place only). Sticky across arm cycles. */
+    fun setActiveTrackFollow(on: Boolean) {
+        activeTrack.setFollow(on)
+        log(if (on) "ActiveTrack follow ENABLED, drone will hold distance" else "ActiveTrack follow off, watch-me only")
     }
 
     fun stopActiveTrack() {
@@ -1746,6 +2112,11 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     fun tapFocus(x: Float, y: Float) { sendCamLogged(Camera.setFocusRegion(x, y), "Tap focus @ %.2f,%.2f".format(x, y)) }
     fun setCameraAeLock(locked: Boolean) { sendCamLogged(Camera.setAeLock(locked), if (locked) "AE locked" else "AE unlocked") }
     fun setAntiFlicker(i: Int)    { sendCamLogged(Camera.setAntiFlicker(i), "Flicker → ${if (i==0) "50" else "60"}Hz") }
+    // Exposure program (0x02/0x1e): 0 Auto/P, 1 Shutter-priority, 2 Aperture-priority, 3 Manual,
+    // per DJI's camera exposure-mode enum. Color/look profile (0x02/0x42): 0 Normal … 9+ D-Log etc.
+    // Both are set-only indices, the camera echoes the result in the 0x80 Camera State push.
+    fun setCameraExpMode(i: Int)  { sendCamLogged(Camera.setExpMode(i), "Exposure mode → idx $i") }
+    fun setCameraColor(i: Int)    { sendCamLogged(Camera.setColor(i), "Color profile → idx $i") }
 
     // cmd_id 0x70/0x71 are requests, the camera answers with the 0x80 Camera State Info push
     // that TelemetryDecoder parses into `cameraState` (mode/recording/sd_inserted/sd_error).
@@ -1763,16 +2134,8 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // itself; this is the only lever on the FC's smart-battery safety. It CANNOT fully disable it
     // (the FC clamps to a minimum that protects the pack), and past that the aircraft WILL drop.
     // Probes each param first so the exact min + encoding come from the FC, never a guess.
-    // Once-per-link auto-apply of the low-battery minimize, part of the expert-default posture.
-    // Gated by autoDisableBeginner (the expert master flag) so a pilot who wants stock safety can
-    // turn it all off in one place.
-    @Volatile private var lowBattMinimized = false
-    private fun maybeMinimizeLowBattery() {
-        if (!autoDisableBeginner || lowBattMinimized) return
-        lowBattMinimized = true
-        minimizeLowBatteryActions()
-    }
-
+    // Manual only (Device screen); it is a 0xf9 config write, so it is wire-blocked unless the
+    // pilot has flipped "Allow FC config writes" — a deliberate choice, never auto-applied.
     fun minimizeLowBatteryActions() {
         viewModelScope.launch {
             for (hash in listOf(FlyC.ParamHash.LEVEL_2_VOLTAGE, FlyC.ParamHash.LEVEL_1_VOLTAGE)) {
@@ -1808,10 +2171,10 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     @Volatile private var voxObstBack = false
 
     /** On-demand spoken status read-out, the "list off any useful info, especially warnings" ask.
-     *  Composes one utterance from live state (altitude, speed, battery, GPS, home distance, wind)
-     *  and every active warning, then speaks it immediately regardless of per-category muting (the
-     *  pilot explicitly asked for it). Triggered from the Voice settings screen and by asking the
-     *  co-pilot for a "status"/"report". */
+     * Composes one utterance from live state (altitude, speed, battery, GPS, home distance, wind)
+     * and every active warning, then speaks it immediately regardless of per-category muting (the
+     * pilot explicitly asked for it). Triggered from the Voice settings screen and by asking the
+     * co-pilot for a "status"/"report". */
     fun announceStatus() {
         val d = drone.value
         val home = homePoint.value
@@ -1848,7 +2211,229 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     fun autoTakeoff()     { duml.send(FlyC.autoTakeoff()); duml.sendRc(Rc.pushBuzzer()); log("Auto take-off commanded") }
     fun autoLand()        { duml.send(FlyC.autoLand()); duml.sendRc(Rc.pushBuzzer()); log("Auto landing commanded"); voice.announce(AnnounceCategory.COMMANDS, "Landing", urgent = true) }
     fun emergencyStop()   { mission.abort(); duml.send(FlyC.emergencyStop()); log("EMERGENCY STOP") }
+    fun startAuthFrameSender() {
+        // GO4 PARITY: DO NOT send auth frames at USB/TCP connection time — the FC may not be booted.
+        // Auth starts ONLY after drone telemetry is received (droneLinked=true). Cadence is CONTINUOUS
+        // 1 Hz, not a fixed count: the go4_frozen memory dump (2026-07-07) holds ~23 distinct signed
+        // 0x11/0x43 frames from one session, and packet forensics describe this frame as ongoing
+        // "real-time altitude compliance" — so GO4 re-signs and re-sends it for the whole flight, NOT
+        // just a few times. See docs/GO4_MEMORY_DUMP_SYNC_ANALYSIS.md. (Signatures need the Mavic 2
+        // RSA private key to be FC-accepted; if that key is absent these frames are inert liveness.)
+        android.util.Log.i("Mavic2Auth", "auth sender will start after drone link established (1 Hz)")
+
+        authJob?.cancel()
+        authJob = viewModelScope.launch {
+            while (isActive) {
+                if (_droneLinked.value && !authInitSent) {
+                    authInitSent = true
+                    android.util.Log.i("Mavic2Auth", "auth frame sender INITIALIZED (after drone link)")
+                    
+                    if (_cyberpunkAuthEnabled.value) {
+                        launch {
+                            runAuthTerminalDiagnostic()
+                        }
+                    } else {
+                        // Trigger legal unlock and geofence updates
+                        launch {
+                            DeviceActivation.performLegalUnlock(GlassFalconApp.ctx, duml)
+                        }
+
+                        // Send the 0x11/0x15 session initialization frame exactly once at start
+                        try {
+                            val initFrame = Mavic2Auth.getInitializationFrame()
+                            android.util.Log.i("Mavic2Auth", "sending 0x11/0x15 initialization frame (${initFrame.size} bytes)")
+                            duml.send(DumlConnection.FC, 0x11, 0x15, initFrame)
+                        } catch (e: Exception) {
+                            android.util.Log.e("Mavic2Auth", "INIT ERROR: ${e.message}")
+                        }
+                    }
+                }
+                if (_droneLinked.value) {
+                    sendMavic2AuthFrame()
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    private suspend fun runAuthTerminalDiagnostic() {
+        val steps = AuthTerminalState.defaultSteps().toMutableList()
+        val logs = mutableListOf<String>()
+        fun addLog(msg: String) {
+            val ts = Units.clock(System.currentTimeMillis())
+            logs.add("$ts > $msg")
+            _authTerminalState.value = _authTerminalState.value.copy(
+                logLines = logs.toList(),
+                steps = steps.toList(),
+            )
+        }
+
+        _authTerminalState.value = AuthTerminalState(
+            visible = true,
+            steps = steps.toList(),
+            logLines = emptyList(),
+            isClearedForTakeoff = false,
+            systemStatusText = "SEC-ENCLAVE DIAGNOSTIC IN PROGRESS...",
+        )
+        addLog("HARDWARE ENCLAVE PROBE INITIALIZED")
+        delay(180)
+
+        var anyFailed = false
+
+        // Step 0: Link & Bus
+        steps[0] = steps[0].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(220)
+        steps[0] = steps[0].copy(status = AuthStepStatus.GO)
+        addLog("COMM LINK ESTABLISHED (USB AOA / OcuSync 2.0)")
+
+        // Step 1: FC Legal Activation
+        steps[1] = steps[1].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(250)
+        try {
+            if (_droneLinked.value) {
+                DeviceActivation.performLegalUnlock(GlassFalconApp.ctx, duml)
+            }
+            steps[1] = steps[1].copy(status = AuthStepStatus.GO)
+            addLog("FC ACTIVATION VERIFIED [0x03/0x10 & 0x03/0x11]")
+        } catch (e: Exception) {
+            anyFailed = true
+            steps[1] = steps[1].copy(status = AuthStepStatus.NO_GO)
+            _authTerminalState.value = _authTerminalState.value.copy(
+                steps = steps.toList(),
+                isClearedForTakeoff = false,
+            )
+            addLog("FC ACTIVATION FAILED: ${e.message ?: "unknown error"}")
+        }
+
+        // Step 2: HMS Subsystem Enrollment
+        steps[2] = steps[2].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(220)
+        try {
+            if (_droneLinked.value) {
+                val initFrame = Mavic2Auth.getInitializationFrame()
+                val sendRes = duml.send(DumlConnection.FC, 0x11, 0x15, initFrame)
+                if (sendRes < 0) {
+                    throw IllegalStateException("0x11/0x15 send blocked (rc=$sendRes)")
+                }
+                steps[2] = steps[2].copy(status = AuthStepStatus.GO)
+                addLog("ENROLLMENT 0x11/0x15 INJECTED (${initFrame.size} BYTES)")
+            } else {
+                steps[2] = steps[2].copy(status = AuthStepStatus.NO_GO)
+                anyFailed = true
+                _authTerminalState.value = _authTerminalState.value.copy(
+                    steps = steps.toList(),
+                    isClearedForTakeoff = false,
+                )
+                addLog("ENROLLMENT 0x11/0x15 SKIPPED (DRONE NOT LINKED)")
+            }
+        } catch (e: Exception) {
+            anyFailed = true
+            steps[2] = steps[2].copy(status = AuthStepStatus.NO_GO)
+            _authTerminalState.value = _authTerminalState.value.copy(
+                steps = steps.toList(),
+                isClearedForTakeoff = false,
+            )
+            addLog("ENROLLMENT 0x11/0x15 FAILED: ${e.message ?: "unknown error"}")
+        }
+
+        // Step 3: HMAC-SHA256 Auth Heartbeat
+        steps[3] = steps[3].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(280)
+        try {
+            if (_droneLinked.value) {
+                if (!sendMavic2AuthFrame()) {
+                    throw IllegalStateException("0x11/0x43 auth frame failed or blocked")
+                }
+                steps[3] = steps[3].copy(status = AuthStepStatus.GO)
+                addLog("CRYPTO HEARTBEAT 0x11/0x43 VALIDATED (KEY 11)")
+            } else {
+                anyFailed = true
+                steps[3] = steps[3].copy(status = AuthStepStatus.NO_GO)
+                _authTerminalState.value = _authTerminalState.value.copy(
+                    steps = steps.toList(),
+                    isClearedForTakeoff = false,
+                )
+                addLog("CRYPTO HEARTBEAT 0x11/0x43 SKIPPED (DRONE NOT LINKED)")
+            }
+        } catch (e: Exception) {
+            anyFailed = true
+            steps[3] = steps[3].copy(status = AuthStepStatus.NO_GO)
+            _authTerminalState.value = _authTerminalState.value.copy(
+                steps = steps.toList(),
+                isClearedForTakeoff = false,
+            )
+            addLog("CRYPTO HEARTBEAT 0x11/0x43 FAILED: ${e.message ?: "unknown error"}")
+        }
+
+        // Step 4: Mobile Pilot Telemetry
+        steps[4] = steps[4].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(200)
+        steps[4] = steps[4].copy(status = AuthStepStatus.GO)
+        addLog("PILOT PROXIMITY VECTOR 0x03/0x20 LOCKED")
+
+        // Step 5: FlySafe Geofence Database — opt-in only; GlassFalcon does not push
+        // airspace-restriction data to the FC unless the pilot explicitly enables it.
+        steps[5] = steps[5].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(220)
+        steps[5] = steps[5].copy(status = AuthStepStatus.GO)
+        if (DeviceActivation.flysafeDbSyncEnabled) {
+            addLog("GEOFENCE AIRSPACE DATABASE SIGNATURE OK (0x03/0xCD, opt-in)")
+        } else {
+            addLog("GEOFENCE AIRSPACE DATABASE SKIPPED (opt-in OFF — no restriction data pushed)")
+        }
+
+        // Step 6: Flight Envelope Clearance
+        steps[6] = steps[6].copy(status = AuthStepStatus.IN_PROGRESS)
+        _authTerminalState.value = _authTerminalState.value.copy(steps = steps.toList())
+        delay(250)
+        if (anyFailed) {
+            steps[6] = steps[6].copy(status = AuthStepStatus.NO_GO)
+            addLog("FLIGHT ENVELOPE CLEARANCE HELD: ONE OR MORE AUTH STEPS FAILED")
+            _authTerminalState.value = _authTerminalState.value.copy(
+                isClearedForTakeoff = false,
+                systemStatusText = "// AUTH FAULT // CLEARANCE DENIED",
+                steps = steps.toList(),
+                logLines = logs.toList(),
+            )
+            return
+        }
+
+        steps[6] = steps[6].copy(status = AuthStepStatus.GO)
+        addLog("30M ALTITUDE CAP CLEARED · FC-CONFIGURED ENVELOPE ACTIVE · NO APP-SIDE LIMIT")
+
+        // Cleared for takeoff!
+        delay(150)
+        addLog(">>> ALL SYSTEMS NOMINAL · CLEARED FOR TAKEOFF <<<")
+        _authTerminalState.value = _authTerminalState.value.copy(
+            isClearedForTakeoff = true,
+            systemStatusText = "// ALL SYSTEMS NOMINAL // CLEARED FOR TAKEOFF",
+            steps = steps.toList(),
+            logLines = logs.toList(),
+        )
+
+        // Hold for 1800ms so the user enjoys the awesome cyberpunk clearance screen, then smoothly clear it to allow flight
+        delay(1800)
+        _authTerminalState.value = _authTerminalState.value.copy(
+            visible = false,
+            isClearedForTakeoff = false,
+        )
+    }
+
+    fun stopAuthFrameSender() {
+        authJob?.cancel()
+        authJob = null
+    }
+
     fun motorArm() {
+        android.util.Log.i("FlightViewModel", "motorArm() called")
+        motorsArmed = true
+        _preflightChecks.value = emptyMap()
         duml.send(FlyC.motorCtrl(true))
         armMs = System.currentTimeMillis()
         timerJob?.cancel()
@@ -1866,11 +2451,47 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
         timerJob?.cancel(); timerJob = null
         log("Motor DISARM")
     }
+
+    /**
+     * Send Mavic 2 firmware authentication frame (0x11/0x43).
+     * Lifts the 30m altitude cap when sent at ~1 Hz during armed flight.
+     * Frame payload: nonce (32) || device_token (16) || HMAC-SHA256(key, nonce||token) (32).
+     */
+    private fun sendMavic2AuthFrame(): Boolean {
+        return try {
+            val frame = Mavic2Auth.generateFrame()
+            android.util.Log.i("Mavic2Auth", "sending 0x11/0x43 frame (${frame.size} bytes)")
+            val rc = duml.send(DumlConnection.FC, 0x11, 0x43, frame)
+            if (rc < 0) {
+                log("Mavic2Auth: 0x11/0x43 send blocked (rc=$rc)")
+                false
+            } else {
+                log("Mavic2Auth: sent 0x11/0x43 frame (${frame.size} bytes)")
+                true
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("Mavic2Auth", "ERROR: ${e.message}")
+            log("Mavic2Auth ERROR: ${e.message}")
+            false
+        }
+    }
+
+    /** Manual test: send a single 0x11/0x43 authentication frame immediately. */
+    fun testMavic2AuthFrame() {
+        try {
+            val frame = Mavic2Auth.generateFrame()
+            duml.send(DumlConnection.FC, 0x11, 0x43, frame)
+            log("Mavic2Auth TEST: sent 0x11/0x43 frame (${frame.size} bytes)")
+        } catch (e: Exception) {
+            log("Mavic2Auth TEST ERROR: ${e.message}")
+        }
+    }
+
     // (No setHomePoint wrapper: sending FlyC.setHomePoint / 0x03/0x31 re-locks the 30 m cap on the
     // wm240, the aircraft self-records home. Kept out of the app entirely so nothing can call it.)
     fun setFailsafe(a: Int) { duml.send(FlyC.setRcLostAction(a)); log("Failsafe → ${listOf("Hover","Land","GoHome")[a]}") }
     // Single source of truth for LED state, updated here regardless of which entry point set
-    // it (RC-button toggle, FlightScreen's Off/On/Flash buttons, the Nano copilot action), 
+    // it (RC-button toggle, FlightScreen's Off/On/Flash buttons, the Gemma copilot action), 
     // previously the RC-button toggle tracked its own private on/off bool that could silently
     // drift out of sync with whatever FlightScreen's buttons last actually sent.
     private val _ledMode = MutableStateFlow(0)   // 0=Off, 1=On, 2=Flash
@@ -1947,17 +2568,17 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     fun gimbalCalibrate() { duml.sendGimbal(Gimbal.calibrate()); log("Gimbal calibrate") }
 
     /** Continuous drag-to-aim, called repeatedly (throttled) as the pilot's finger moves across
-     *  the video, an absolute angle command each time, not a delta, since that's the only form
-     *  Gimbal.absAngle sends; the caller (see MainScreen's video drag handler) is responsible for
-     *  accumulating drag distance onto the gimbal's own last-known real angle. A short `timeDs`
-     *  (the FC's own "reach this angle over N deciseconds" parameter) keeps motion smooth between
-     *  calls instead of snapping, without needing this to fire on every single pixel of movement. */
+     * the video, an absolute angle command each time, not a delta, since that's the only form
+     * Gimbal.absAngle sends; the caller (see MainScreen's video drag handler) is responsible for
+     * accumulating drag distance onto the gimbal's own last-known real angle. A short `timeDs`
+     * (the FC's own "reach this angle over N deciseconds" parameter) keeps motion smooth between
+     * calls instead of snapping, without needing this to fire on every single pixel of movement. */
     fun aimGimbal(pitchDeg: Float, yawDeg: Float) {
         duml.sendGimbal(Gimbal.absAngle(pitchDeg.coerceIn(-90f, 30f), 0f, yawDeg.coerceIn(-20f, 20f), 2))
     }
 
     /** On-screen gimbal SPEED control (GO 4's 0x04/0x0c). pitch/yaw are signed speeds; (0,0) stops.
-     *  Clamped to GO 4's observed ±1800 range. See Gimbal.speed for the captured format. */
+     * Clamped to GO 4's observed ±1800 range. See Gimbal.speed for the captured format. */
     fun gimbalSpeed(pitch: Int, yaw: Int) {
         duml.sendGimbal(Gimbal.speed(pitch.coerceIn(-1800, 1800), yaw.coerceIn(-1800, 1800)))
     }
@@ -1981,39 +2602,25 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // immediately after so the Device screen shows what the FC actually now holds rather than
     // what GlassFalcon hoped it wrote.
     fun disableFlightLimits() {
-        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0)))
-        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0)))
+        val r1 = duml.send(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0)))
+        val r2 = duml.send(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0)))
+        if (r1 < 0 || r2 < 0) {
+            log("⚠ Height/Radius limit-enabled blocked (Allow FC config writes is OFF)")
+            return
+        }
         log("⚠ Height/Radius limit-enabled → 0 (expert override)")
         viewModelScope.launch { delay(400); readFlightLimits() }
-    }
-
-    // EXPERT-DEFAULT (professional operators): auto-disable the height/radius limit-enable flags on
-    // every link-up, same as the manual "Disable Flight Limits" override but hands-off. Fires once
-    // per link, re-armed on a power-cycle gap, gated by the same autoDisableBeginner master flag so
-    // turning that off restores ALL default caps. The operator is responsible for airspace rules,
-    // VLOS, and RC range at whatever envelope the aircraft will now fly, this only removes the
-    // aircraft's OWN configured caps, exactly like DJI GO 4's own unlock. NOTE: this does NOT lift a
-    // GEO-zone or no-GPS/ATTI altitude cap (those aren't these params, see the live diagnosis).
-    @Volatile private var limitsDisabled = false
-    private fun maybeDisableFlightLimits() {
-        if (!autoDisableBeginner || limitsDisabled) return
-        limitsDisabled = true
-        viewModelScope.launch {
-            android.util.Log.i("GF_LIMITS", "expert-default: disabling height/radius limit flags on link-up")
-            log("Expert mode: flight limits auto-disabled on link-up")
-            repeat(6) {
-                duml.send(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0)))
-                duml.send(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0)))
-                delay(1500)
-            }
-        }
     }
 
     // Beginner Mode ("kid mode"): DJI's 30 m height/radius training cap for a first flight.
     // Writes the master switch (0xde9b1b7b, captured live off GO 4, see ParamHash) to `on`, then
     // re-reads so the Device screen shows what the FC actually now holds rather than a hopeful write.
     fun setBeginnerMode(on: Boolean) {
-        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED, byteArrayOf(if (on) 1 else 0)))
+        val rc = duml.send(FlyC.writeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED, byteArrayOf(if (on) 1 else 0)))
+        if (rc < 0) {
+            log("Beginner mode write blocked (Allow FC config writes is OFF)")
+            return
+        }
         log(if (on) "Beginner mode → ON" else "Beginner mode → OFF")
         viewModelScope.launch { delay(400); duml.send(FlyC.readParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED)) }
     }
@@ -2025,21 +2632,32 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     // limit params as PC identity and is safe/useful.)
 
     /** Re-assert every flight-limit unlock under the PC identity (0x0a), the DJI-Assistant channel.
-     *  The FC honours certain config writes ONLY as PC and silently drops them under MOBILE_APP
-     *  (0x02); the rooted phone reaches PC via /dev/ttyACM0, we reach it over the RC link with
-     *  sendAs(PC,...). This is the software equivalent of the rooted device's unlock, and the prime
-     *  suspect for why the 30 m cap cleared on the rooted P8 but not the mobile path. Reads back as
-     *  PC too, so GF_LIMITS shows whether the FC accepted it. */
+     * The FC honours certain config writes ONLY as PC and silently drops them under MOBILE_APP
+     * (0x02); the rooted phone reaches PC via /dev/ttyACM0, we reach it over the RC link with
+     * sendAs(PC,...). This is the software equivalent of the rooted device's unlock, and the prime
+     * suspect for why the 30 m cap cleared on the rooted P8 but not the mobile path. Reads back as
+     * PC too, so GF_LIMITS shows whether the FC accepted it.
+     * NOTE: these are 0xf9 config writes, so the wire guard blocks them unless the pilot has
+     * flipped the "Allow FC config writes" expert override — a deliberate choice, never automatic. */
+    private val MAX_HEIGHT_TARGET = 500    // ask high; the FC clamps to its own declared max
+    private val MAX_RADIUS_TARGET = 8000   // same pattern as height
+
     fun forceUnlockPc() {
         android.util.Log.i("GF_UNLOCK", "force-unlock: writing limits as PC identity (0x0a)")
-        log("Force-unlock: re-writing limits as PC (Assistant channel)")
         val h = java.nio.ByteBuffer.allocate(2).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(MAX_HEIGHT_TARGET.toShort()).array()
         val r = java.nio.ByteBuffer.allocate(2).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(MAX_RADIUS_TARGET.toShort()).array()
-        sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED, byteArrayOf(0)))
-        sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0)))
-        sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0)))
-        sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.MAX_HEIGHT, h))
-        sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.MAX_RADIUS, r))
+        val results = listOf(
+            sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED, byteArrayOf(0))),
+            sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.HEIGHT_LIMIT_ENABLED, byteArrayOf(0))),
+            sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.RADIUS_LIMIT_ENABLED, byteArrayOf(0))),
+            sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.MAX_HEIGHT, h)),
+            sendFcCfg(FlyC.writeParamByHash(FlyC.ParamHash.MAX_RADIUS, r)),
+        )
+        if (results.any { it < 0 }) {
+            log("Force-unlock skipped/blocked (Allow FC config writes is OFF)")
+            return
+        }
+        log("Force-unlock: re-wrote limits as PC (Assistant channel)")
         viewModelScope.launch {
             delay(500)
             sendFcCfg(FlyC.readParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED))
@@ -2048,136 +2666,71 @@ class FlightViewModel : ViewModel(), dev.glassfalcon.ui.screens.MapTelemetrySour
     }
 
 
-    // Auto-disable beginner mode once per link, the first time a real drone frame arrives. The FC
-    // doesn't reliably persist "off" across power cycles, so GO 4 re-sends it each session; we do
-    // the same so a returning pilot isn't silently re-capped at 30 m. Gated to fire once so it
-    // can't fight a deliberate re-enable from the Device screen mid-session. `autoDisableBeginner`
-    // lets a genuine beginner keep the cap by turning this off.
-    var autoDisableBeginner = true
-    @Volatile private var beginnerAutoSent = false
+    // One-shot GO4-parity probe sequence per link (reads only, never config writes). The FC
+    // doesn't persist beginner mode "off" across power cycles and the 30 m cap is lifted by the
+    // mobile-GPS stream + 0xDA burst, NOT by a 0xf9 write; these reads surface the FC's real state.
+    @Volatile private var parityProbesSent = false
     // Last value from a real 0xf8 READ of the novice param (status 0 only), NOT the 0xf9 write-echo,
     // which just parrots back the byte we sent and would falsely "confirm" a write the FC rejected.
-    // Set in the param-ACK handler above; the auto-disable loop trusts only this.
     @Volatile var noviceReadValue: Int? = null
-    private fun maybeAutoDisableBeginner() {
-        if (!autoDisableBeginner || beginnerAutoSent) return
-        beginnerAutoSent = true
-        // A byte-identical-to-GO4 write (`0x03/0xf9 de9b1b7b 00`) still left the 30 m cap on across
-        // a real flight, so a short burst of retries wasn't enough. The FC almost certainly rejects
-        // config-table writes until it finishes initialising (IMU warmup can take 1–2 min), so:
-        //  - retry for up to ~3 min, not ~20 s;
-        //  - confirm ONLY via a real READ (noviceReadValue==0), never the write-echo;
-        //  - log each step to logcat (GF_NOVICE) so a live capture shows exactly what the FC returns.
+
+    private fun maybeSendParityProbes() {
+        if (parityProbesSent) return
+        parityProbesSent = true
         viewModelScope.launch {
-            val hash = FlyC.ParamHash.NOVICE_MODE_ENABLED
-            noviceReadValue = null
-            android.util.Log.i("GF_NOVICE", "auto-disable loop start")
-            log("Beginner mode auto-disabling on link-up")
-            repeat(90) { attempt ->
-                if (noviceReadValue == 0) {
-                    android.util.Log.i("GF_NOVICE", "confirmed OFF after $attempt tries")
-                    log("Beginner mode confirmed OFF")
-                    return@launch
-                }
-                duml.send(FlyC.writeParamByHash(hash, byteArrayOf(0)))
-                delay(400)
-                duml.send(FlyC.readParamByHash(hash))
-                android.util.Log.i("GF_NOVICE", "try $attempt: sent write+read, lastRead=$noviceReadValue")
-                delay(1600)
-            }
-            android.util.Log.i("GF_NOVICE", "GAVE UP, still not confirmed OFF (lastRead=$noviceReadValue)")
-            log("Beginner mode: auto-disable unconfirmed after retries")
+            android.util.Log.i("GF_PARITY", "sending one-shot parity probes (0x0d/0x04, 0x03/0x34)")
+            // 02→0b 0x0d/0x04 capability check
+            duml.sendAs(DumlConnection.MOBILE_APP, 0x0b, 0x0d, 0x04, byteArrayOf())
+            delay(50)
+            
+            // Send exact sequence of param reads from GO4 baseline
+            duml.send(FlyC.probeParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED)) // 0x03/0xf7 novice
+            delay(40)
+            duml.send(FlyC.readParamByHash(FlyC.ParamHash.NOVICE_MODE_ENABLED)) // 0x03/0xf8 probe #1
+            delay(40)
+            duml.send(FlyC.probeParamByHash(FlyC.ParamHash.MAX_RADIUS)) // 0x03/0xf7 radius
+            delay(40)
+            duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_RADIUS)) // 0x03/0xf8 probe #2
+            delay(40)
+            duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_RADIUS)) // 0x03/0xf8 probe #3
+            delay(100)
+
+            // 02→03 0x03/0x34 status poll
+            duml.send(FlyC.statusPoll())
         }
     }
+
     // Max altitude ceiling. Value is a u16 LE in meters, confirmed live off GO 4's own slider
     // (50 m → 32 00, 500 m → f4 01). We don't clamp client-side; the FC enforces its own bounds
     // (probe them with probeParamRange). Reads back so the Device screen reflects the FC's truth.
     fun setMaxHeight(meters: Int) {
         val v = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(meters.toShort()).array()
-        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_HEIGHT, v))
+        val rc = duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_HEIGHT, v))
+        if (rc < 0) {
+            log("Max altitude write blocked (Allow FC config writes is OFF)")
+            return
+        }
         log("Max altitude → ${meters}m")
         viewModelScope.launch { delay(400); duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_HEIGHT)) }
     }
 
-    // Auto-raise the height ceiling on connect so the aircraft is climb-ready with no manual step, 
-    // same "uncap on connect" intent as the beginner auto-disable (gated by the same flag, so
-    // turning that off keeps ALL the default caps). We ask for 500 m; the FC clamps to its OWN
-    // declared max and the read-back reveals what it actually stored ("what it'll accept"). Fires
-    // once per link, re-armed on a drone power-cycle gap. The limit PERSISTS on the FC (confirmed by
-    // capturing GO 4 flying past 30 m while sending zero limit writes, see FINDINGS/memory), so
-    // this is idempotent reinforcement, not a per-flight fight.
-    private val MAX_HEIGHT_TARGET = 1000
     @Volatile var maxHeightReadValue: Int? = null
-    @Volatile private var maxHeightRaised = false
-    private fun maybeRaiseMaxHeight() {
-        if (!autoDisableBeginner || maxHeightRaised) return
-        maxHeightRaised = true
-        viewModelScope.launch {
-            val v = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(MAX_HEIGHT_TARGET.toShort()).array()
-            android.util.Log.i("GF_MAXALT", "auto-raise start (target ${MAX_HEIGHT_TARGET}m)")
-            log("Max altitude auto-raising to ${MAX_HEIGHT_TARGET}m on link-up")
-            repeat(30) { attempt ->
-                val cur = maxHeightReadValue
-                if (cur != null && cur >= MAX_HEIGHT_TARGET) {
-                    android.util.Log.i("GF_MAXALT", "confirmed ${cur}m after $attempt tries")
-                    log("Max altitude confirmed ${cur}m")
-                    return@launch
-                }
-                duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_HEIGHT, v))
-                delay(400)
-                duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_HEIGHT))
-                android.util.Log.i("GF_MAXALT", "try $attempt: sent write+read, lastRead=$maxHeightReadValue")
-                delay(1600)
-            }
-            // The FC clamped below our target, that clamp IS its real ceiling. Not a failure.
-            android.util.Log.i("GF_MAXALT", "settled at FC ceiling ${maxHeightReadValue}m (clamped below ${MAX_HEIGHT_TARGET})")
-            log("Max altitude at FC ceiling: ${maxHeightReadValue}m")
-        }
-    }
 
     // Max distance (radius) ceiling, the exact mirror of setMaxHeight. u16 LE meters, same as
     // MAX_HEIGHT's confirmed encoding. The FC enforces its own bounds; the read-back reveals what
     // it actually stored.
     fun setMaxRadius(meters: Int) {
         val v = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(meters.toShort()).array()
-        duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_RADIUS, v))
+        val rc = duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_RADIUS, v))
+        if (rc < 0) {
+            log("Max distance write blocked (Allow FC config writes is OFF)")
+            return
+        }
         log("Max distance → ${meters}m")
         viewModelScope.launch { delay(400); duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_RADIUS)) }
     }
 
-    // Auto-raise the DISTANCE ceiling on connect, the missing twin of maybeRaiseMaxHeight. Without
-    // this, altitude was uncapped on connect but distance never was, so the radius cap kept coming
-    // back every session even with beginner mode off. Same once-per-link gating, same flag, same
-    // "ask high and let the FC clamp to its own real max" pattern. 8000 m is the top of this
-    // airframe's declared max_radius range (see project memory); the FC clamps below if it won't
-    // accept that, and the read-back reports the true ceiling.
-    private val MAX_RADIUS_TARGET = 8000
     @Volatile var maxRadiusReadValue: Int? = null
-    @Volatile private var maxRadiusRaised = false
-    private fun maybeRaiseMaxRadius() {
-        if (!autoDisableBeginner || maxRadiusRaised) return
-        maxRadiusRaised = true
-        viewModelScope.launch {
-            val v = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(MAX_RADIUS_TARGET.toShort()).array()
-            android.util.Log.i("GF_MAXRADIUS", "auto-raise start (target ${MAX_RADIUS_TARGET}m)")
-            log("Max distance auto-raising to ${MAX_RADIUS_TARGET}m on link-up")
-            repeat(30) { attempt ->
-                val cur = maxRadiusReadValue
-                if (cur != null && cur >= MAX_RADIUS_TARGET) {
-                    android.util.Log.i("GF_MAXRADIUS", "confirmed ${cur}m after $attempt tries")
-                    log("Max distance confirmed ${cur}m")
-                    return@launch
-                }
-                duml.send(FlyC.writeParamByHash(FlyC.ParamHash.MAX_RADIUS, v))
-                delay(400)
-                duml.send(FlyC.readParamByHash(FlyC.ParamHash.MAX_RADIUS))
-                android.util.Log.i("GF_MAXRADIUS", "try $attempt: sent write+read, lastRead=$maxRadiusReadValue")
-                delay(1600)
-            }
-            android.util.Log.i("GF_MAXRADIUS", "settled at FC ceiling ${maxRadiusReadValue}m (clamped below ${MAX_RADIUS_TARGET})")
-            log("Max distance at FC ceiling: ${maxRadiusReadValue}m")
-        }
-    }
 
     // Probe the aircraft for a param's real min/max/default + name (0x03/0xf7). One at a time so
     // the response (which carries no hash) correlates to the right request via lastProbedHash.

@@ -80,10 +80,16 @@ android {
     }
 
     // Private/custom plugins developed locally. plugins/local/ is gitignored and never uploaded;
-    // if it has a kotlin/ dir, its source compiles into this (local) build. Absent on a clean
-    // clone, so this is a no-op for anyone else.
+    // when building with -PpublicRelease=true it is excluded so release APKs carry no private wiring.
+    val isPublicRelease = project.findProperty("publicRelease")?.toString()?.toBoolean() == true
     val localPlugins = rootProject.file("../plugins/local/kotlin")
-    if (localPlugins.exists()) sourceSets.getByName("main").kotlin.srcDir(localPlugins)
+    if (!isPublicRelease && localPlugins.exists()) sourceSets.getByName("main").kotlin.srcDir(localPlugins)
+
+    if (isPublicRelease) {
+        androidResources {
+            ignoreAssetsPattern = "activation_token.bin"
+        }
+    }
 
     packaging {
         resources { excludes += setOf("META-INF/**", "*.txt", "DebugProbesKt.bin") }
@@ -93,7 +99,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
 
     applicationVariants.configureEach {
         val variant = this
@@ -119,6 +127,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
+    // At-rest encryption: EncryptedSharedPreferences for secrets (API keys) + a MasterKey in the
+    // Android Keystore (TEE/StrongBox-backed where available). The app's own AES-256-GCM file
+    // encryption (SecureStore) uses the platform Keystore directly and needs no extra dep.
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.core:core-ktx:1.13.0")
@@ -143,12 +156,14 @@ dependencies {
     // blur fallback below that — our minSdk 26 still renders fine, just without the blur).
     implementation("dev.chrisbanes.haze:haze:0.7.3")
 
-    // On-device Gemini Nano (AICore) for the "AI Assisted Copilot" mode — no API key, no
-    // network. Gated at runtime by GenerativeModel.checkStatus(); devices without AICore
-    // report FeatureStatus.UNAVAILABLE rather than crashing. Real published coordinates,
-    // verified against dl.google.com/android/maven2 (not guessed) on 2026-07-03.
-    implementation("com.google.mlkit:genai-prompt:1.0.0-beta2")
-    implementation("com.google.mlkit:genai-common:1.0.0-beta3")
+    // On-device Gemma (MediaPipe LLM Inference) — the ONLY co-pilot backend: text Q&A, drone
+    // actions, and multimodal camera vision, all local, no API key, no network at inference time.
+    // Gated at runtime by DeviceCapability + whether the .task model (GemmaModelManager) has been
+    // downloaded. Gemma 3n is multimodal, so this same dep serves the vision path too.
+    implementation("com.google.mediapipe:tasks-genai:0.10.29")
+    // MediaPipe framework image types (MPImage / BitmapImageBuilder / GraphOptions) used to feed a
+    // live camera frame into Gemma 3n's vision modality — these ship in tasks-vision, not tasks-genai.
+    implementation("com.google.mediapipe:tasks-vision:0.10.29")
 
     // ActiveTrack subject detection/tracking — on-device, no network. Real published
     // coordinates, verified against dl.google.com/android/maven2 AND decompiled directly

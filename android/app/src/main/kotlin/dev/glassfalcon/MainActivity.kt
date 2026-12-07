@@ -170,6 +170,7 @@ class MainActivity : ComponentActivity() {
             "status"  -> { vm.duml.send(0x03, 0x03, 0x01, byteArrayOf());          vm.log("BENCH flyc_status →FC") }
             "fcinfo"  -> { vm.duml.send(0x03, 0x03, 0x37, byteArrayOf());          vm.log("BENCH fcinfo →FC") }
             "activate" -> { vm.duml.send(FlyC.activationInfo());                  vm.log("BENCH activationInfo →FC") }
+            "auth"     -> { vm.triggerAuthTerminalSequence();                     vm.log("BENCH authTerminal →UI") }
         }
     }
 

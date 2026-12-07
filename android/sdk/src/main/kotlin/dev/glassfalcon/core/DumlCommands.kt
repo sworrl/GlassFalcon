@@ -26,6 +26,55 @@ object General {
     fun getSerial()      = Cmd(0x00, 0x51, byteArrayOf())
 }
 
+// ── Security & Authentication ───────────────────────────────────────────────
+object Security {
+    fun sendEnrollment() = Cmd(0x11, 0x15, Auth.getEnrollmentPayload())
+    fun sendAuthentication() = Cmd(0x11, 0x43, Auth.getAuthenticationPayload())
+    fun sendInitializationBurst(sequence: Int, deviceId: ByteArray) = Cmd(0x03, 0xDA, Auth.getInitializationBurstPayload(sequence, deviceId))
+}
+
+// ── Smart Flight Modes ──────────────────────────────────────────────────────
+object SmartModes {
+    fun activeTrackStart(targetX: Int, targetY: Int, width: Int, height: Int, mode: Int = 0): Cmd {
+        val payload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(targetX.toShort()).putShort(targetY.toShort())
+            .putShort(width.toShort()).putShort(height.toShort())
+            .put(mode.toByte()).array()
+        return Cmd(0x09, 0x01, payload)
+    }
+
+    fun activeTrackUpdate(pitchRate: Float, rollRate: Float, yawRate: Float, throttle: Float, ctrlFlag: Int): Cmd {
+        val payload = ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(pitchRate).putFloat(rollRate)
+            .putFloat(yawRate).putFloat(throttle)
+            .put(ctrlFlag.toByte()).array()
+        return Cmd(0x09, 0x03, payload)
+    }
+
+    fun activeTrackStop() = Cmd(0x09, 0x02, byteArrayOf(0x00))
+
+    fun poiSetHotpoint(latRad: Double, lonRad: Double, altM: Double, radiusM: Float, velocityMs: Float, direction: Int = 0, heading: Int = 0): Cmd {
+        val payload = ByteBuffer.allocate(34).order(ByteOrder.LITTLE_ENDIAN)
+            .putDouble(latRad).putDouble(lonRad).putDouble(altM)
+            .putFloat(radiusM).putFloat(velocityMs)
+            .put(direction.toByte()).put(heading.toByte()).array()
+        return Cmd(0x03, 0x46, payload)
+    }
+
+    fun poiAction(action: Int) = Cmd(0x03, 0x47, byteArrayOf(action.toByte()))
+
+    fun quickShotStart(subMode: Int, targetX: Int, targetY: Int, distanceM: Int): Cmd {
+        val payload = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .put(subMode.toByte())
+            .putShort(targetX.toShort()).putShort(targetY.toShort())
+            .putShort(distanceM.toShort()).put(1.toByte()).array()
+        return Cmd(0x09, 0x25, payload)
+    }
+
+    fun quickShotStop() = Cmd(0x09, 0x26, byteArrayOf(0x00))
+}
+
+
 // ── Camera ───────────────────────────────────────────────────────────────────
 // 2026-07-03 kprobe capture (real DJI GO4 session, wm240): cmd_set 0x01 ("SPECIAL" per
 // dji-dumlv1-proto's own cmd_set table) is a distinct category from cmd_set 0x02 ("CAMERA")
@@ -96,25 +145,49 @@ object FlyC {
     fun returnHome() = Cmd(0x03, 0x0d, byteArrayOf(0x01))
 
     /**
+     * "Push Geofence License" (0x03/0xcd). Uploads a cryptographically signed geofence
+     * unlock license directly to the flight controller. The payload must be the raw,
+     * unmodified signed JSON or binary blob downloaded from DJI's FlySafe API.
+     */
+    fun pushGeofenceLicense(payload: ByteArray): Cmd = Cmd(0x03, 0xcd, payload)
+
+    /**
      * "Send GPS To Flyc" (0x03/0x20, named in dji-dumlv1-flyc.lua). Pushes the MOBILE device's
      * (phone's) GPS position to the flight controller. CAPTURED live from DJI GO 4 v4.3.64 via the
      * acc_write kprobe (2026-07-05), GO 4 sends this every few seconds; GlassFalcon never did,
      * which is why the aircraft stayed clamped at the ~30 m envelope: without the app feeding it a
-     * mobile position the FC restricts flight. Decoded 13-byte payload (verified against the live
-     * NM coordinates in the capture):
-     *   [0]     0x03, fixed type byte
-     *   [1..4]  latitude  as int32 LE, degrees × 1e6  (0x0216fdbc = 35.127228 → 35.127°N)
-     *   [5..8]  longitude as int32 LE, degrees × 1e6  (0xf9a23534 = -105.943244 → -105.943°W)
-     *   [9..12] unix timestamp, seconds, uint32 LE (ticks up each send)
+     * mobile position the FC restricts flight. Decoded 13-byte payload:
+     * [0]     0x03, fixed type byte
+     * [1..4]  latitude  as int32 LE, degrees * 1e7  (e.g. 37.7749 * 1e7)
+     * [5..8]  longitude as int32 LE, degrees * 1e7  (e.g. -122.4194 * 1e7)
+     * [9..12] unix timestamp, seconds, uint32 LE (ticks up each send)
      */
     fun sendGpsToFlyc(lat: Double, lon: Double, unixSec: Long): Cmd {
         val buf = java.nio.ByteBuffer.allocate(13).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         buf.put(0x03)
-        buf.putInt((lat * 1e6).toInt())
-        buf.putInt((lon * 1e6).toInt())
+        buf.putInt((lat * 1e7).toInt())
+        buf.putInt((lon * 1e7).toInt())
         buf.putInt(unixSec.toInt())
         return Cmd(0x03, 0x20, buf.array())
     }
+
+    // ── 0x03/0xDA "Param Init" unlock burst ──────────────────────────────────────────────
+    // THE 30 m-cap unlock burst. These three frames are verbatim from a live DJI GO 4 capture
+    // (2026-07-07, t+4.38/4.55/4.59 s after USB connect) and are the FC-accepted authorization
+    // sequence; the version/signature field is 0x2e9f. FlightViewModel sends this burst ONCE per
+    // session, then repeats the keepalive below every ~5 s. Do not replace with a synthetic burst.
+    private fun hx(s: String) = ByteArray(s.length / 2) {
+        ((s[it * 2].digitToInt(16) shl 4) or s[it * 2 + 1].digitToInt(16)).toByte()
+    }
+    val UNLOCK_0XDA_BURST: List<Cmd> = listOf(
+        "0d5d99da2e9f010000a85f5d002e8ce3fe",
+        "0d079ada2e9f010000a85f5d002e8ce3fe",
+        "0d309ada2e9f010000a85f5d002e8ce3fe",
+    ).map { Cmd(0x03, 0xda, hx(it)) }
+    val UNLOCK_0XDA_KEEPALIVE: Cmd = Cmd(0x03, 0xda, hx("05ff000000"))
+
+    fun statusPoll() = Cmd(0x03, 0x34, byteArrayOf())
+
     // FLYC Function Control (0x03/0x2a), sets wm610_app_command.function_command. Undocumented
     // upstream (dji-firmware-tools' dissector declares this an opaque raw byte, no enum), no
     // vendored research repo had a wm240-confirmed trigger value.
@@ -160,9 +233,9 @@ object FlyC {
     }
 
     /** Set Home Point (0x03/0x31). ⚠️ DO NOT SEND on the Mavic 2 (wm240): live-confirmed 2026-07-05
-     *  that sending this RE-LOCKS the 30 m altitude/distance "kid mode" cap, the aircraft records
-     *  its own home automatically, and the cap is lifted by the mobile-GPS stream (0x03/0x20), not
-     *  by setting home. Kept here only to document the command; the app never calls it. */
+     * that sending this RE-LOCKS the 30 m altitude/distance "kid mode" cap, the aircraft records
+     * its own home automatically, and the cap is lifted by the mobile-GPS stream (0x03/0x20), not
+     * by setting home. Kept here only to document the command; the app never calls it. */
     fun setHomePoint(lat: Double, lon: Double, alt: Float = 0f): Cmd {
         val buf = ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt((lat * 1e7).toInt())
@@ -172,8 +245,8 @@ object FlyC {
     }
 
     /** Get Home Point (0x03/0x44, catalogued "0x31 Set, 0x44 Get"). Response echoes the FC's
-     *  recorded home: home lon/lat as little-endian doubles in RADIANS, followed by other status
-     *  and the FC serial (ASCII). Read-only and safe to send (unlike [setHomePoint]). */
+     * recorded home: home lon/lat as little-endian doubles in RADIANS, followed by other status
+     * and the FC serial (ASCII). Read-only and safe to send (unlike [setHomePoint]). */
     fun getHomePoint(): Cmd = Cmd(0x03, 0x44, ByteArray(0))
 
     // ── Config table by-hash (0x03/0xf8 read, 0x03/0xf9 write) ────────────────
@@ -211,6 +284,12 @@ object FlyC {
         const val LEVEL_2_VOLTAGE      = 0x5ac75bcdL  // g_config.voltage2.level_2_voltage_0 (RTH)
     }
 
+    fun probeParamByHash(hash: Long): Cmd {
+        val buf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(hash.toInt())
+        return Cmd(0x03, 0xf7, buf.array())
+    }
+
     fun readParamByHash(hash: Long): Cmd {
         val buf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(hash.toInt())
@@ -225,8 +304,8 @@ object FlyC {
     }
 
     /** Encode a numeric param value into `size` bytes per its [typeId] (from a ParamInfo probe),
-     *  for [writeParamByHash]. Used to write a param's FC-declared min/max back verbatim without
-     *  guessing its encoding. */
+     * for [writeParamByHash]. Used to write a param's FC-declared min/max back verbatim without
+     * guessing its encoding. */
     fun encodeParamValue(v: Double, typeId: Int, size: Int): ByteArray {
         val n = if (size in 1..8) size else 4
         val bb = ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN)
@@ -279,7 +358,7 @@ object FlyC {
     )
 
     /** Decode a 0x03/0xf7 param-info response. Returns null if too short to hold the fixed header
-     *  (status + 3×u16 + 3×4-byte limits = 19 bytes). min/max/def are decoded per `typeId`. */
+     * (status + 3×u16 + 3×4-byte limits = 19 bytes). min/max/def are decoded per `typeId`. */
     fun parseParamInfo(payload: ByteArray): ParamInfo? {
         if (payload.size < 19) return null
         val b = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
@@ -310,7 +389,7 @@ object FlyC {
         return Cmd(0x03, 0xe0, b.array())
     }
     /** 0xe0 response: status u16, table_no u16, entries_crc u32, entries_num u32. Returns the
-     *  number of params in the table (entries_num) or null. */
+     * number of params in the table (entries_num) or null. */
     fun parseTableAttribs(payload: ByteArray): Int? {
         if (payload.size < 12) return null
         return ByteBuffer.wrap(payload, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
@@ -359,6 +438,13 @@ object Rc {
     // sound, or the wrong sound), not safety-critical like a flight command, so shipping
     // this experimental rather than waiting for a kprobe-confirmed capture is reasonable.
     fun pushBuzzer(pattern: Int = 1) = Cmd(0x06, 0xf7, byteArrayOf(pattern.toByte()))
+
+    // RC Enter App Mode Request (0x06/0x37): signals to the RC that a mobile app is connected
+    // and taking control. When the RC receives this command, it exits "LOS-only mode"
+    // (the ~30m restriction when no screen app is present) and allows full altitude/distance flight.
+    // This is the documented DJI protocol command for app presence notification.
+    // Reference: dji-dumlv1-proto.lua RC_UART_CMD_TEXT table, line 206
+    fun enterAppMode() = Cmd(0x06, 0x37, byteArrayOf())
 }
 
 // ── Gimbal ───────────────────────────────────────────────────────────────────
@@ -370,7 +456,7 @@ object Gimbal {
      * gimbal drag (dji-dumlv1-gimbal.lua names 0x0C "Gimbal Ext Ctrl Accel, Speed Control").
      * CAPTURED from GO 4 via acc_write kprobe (2026-07-05). 7-byte payload, three int16 LE axis
      * speeds + a flag byte:
-     *   [0..1] yaw speed   [2..3] roll (always 0 on wm240)   [4..5] pitch speed   [6] flag 0x80
+     * [0..1] yaw speed   [2..3] roll (always 0 on wm240)   [4..5] pitch speed   [6] flag 0x80
      * Values are angular SPEED (not angle); GO 4 feeds a SQUARED expo of finger displacement
      * (observed values were exact squares: 8²=64, 21²=441, 47²=2209), which is what makes the drag
      * smooth instead of jumpy. Send continuously while dragging; send (0,0) to stop.
@@ -396,4 +482,8 @@ object Gimbal {
         buf.put(timeDs.toByte())
         return Cmd(0x04, 0x0a, buf.array())
     }
+}
+
+object Sys {
+    fun capabilityCheck() = Cmd(0x0d, 0x04, byteArrayOf())
 }

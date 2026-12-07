@@ -7,6 +7,8 @@
 
 package dev.glassfalcon.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -16,9 +18,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.glassfalcon.R
 import dev.glassfalcon.core.*
 import dev.glassfalcon.ui.*
 
@@ -184,16 +190,39 @@ fun DeviceScreen(vm: FlightViewModel) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Flight Limits (Expert)", color = TextSec, fontSize = 11.sp)
                 Text(
-                    "Reads/writes the FC's OWN height and radius limit config over the generic " +
-                    "param-hash channel DJI Assistant 2 uses (0x03/0xF8 read, 0x03/0xF9 write), " +
-                    "not a client-side cap GlassFalcon enforces. Disabling assumes the two " +
-                    "\"_enabled\" flags are single-byte booleans like every other confirmed hash " +
-                    "in this table; that specific assumption hasn't been read-back-confirmed on " +
-                    "real hardware yet, so verify the read-back below after disabling.",
+                    "Reads the FC's OWN height and radius limit config over the generic " +
+                    "param-hash channel DJI Assistant 2 uses (0x03/0xF8 read, 0x03/0xF9 write). " +
+                    "GlassFalcon never enforces a client-side cap. The 30 m novice ceiling is " +
+                    "lifted by the GO4-parity unlock (mobile-GPS stream + 0x03/0xDA burst), NOT " +
+                    "by these writes — in fact a 0x03/0xF9 config write is what RE-LOCKS the cap, " +
+                    "so writes are wire-blocked unless you explicitly allow them below.",
                     color = TextSec, fontSize = 10.sp, lineHeight = 14.sp,
                 )
                 val limits by vm.flightLimits.collectAsState()
                 val ranges by vm.paramInfo.collectAsState()
+                val writesAllowed by vm.configWritesAllowed.collectAsState()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Allow FC config writes", color = TextPri, fontSize = 12.sp)
+                        Text(
+                            if (writesAllowed) "Expert override ON — writes reach the FC; a 0xf9 write can re-lock the 30 m cap."
+                            else "Writes blocked at the wire (GO4-parity unlock active). Legality and limits are yours to manage.",
+                            color = if (writesAllowed) DjiRed else TextSec,
+                            fontSize = 9.sp, lineHeight = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = writesAllowed,
+                        onCheckedChange = { vm.setConfigWritesAllowed(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = DjiRed,
+                            checkedTrackColor = DjiRed.copy(alpha = 0.5f),
+                        ),
+                    )
+                }
                 val rows = listOf(
                     "Beginner mode"        to FlyC.ParamHash.NOVICE_MODE_ENABLED,
                     "Height limit enabled" to FlyC.ParamHash.HEIGHT_LIMIT_ENABLED,
@@ -234,7 +263,7 @@ fun DeviceScreen(vm: FlightViewModel) {
                     }
                     Button(
                         onClick = { confirmDisable = true },
-                        enabled = app.connected,
+                        enabled = app.connected && writesAllowed,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = DjiRed.copy(alpha = 0.2f)),
                     ) { Text("Disable limits", color = DjiRed, fontSize = 12.sp) }
@@ -243,10 +272,10 @@ fun DeviceScreen(vm: FlightViewModel) {
                 // most wants off/raised. "Set max alt" uses the probed ceiling if we have it.
                 val maxAltCeiling = ranges[FlyC.ParamHash.MAX_HEIGHT]?.max?.toInt() ?: 500
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DevButton("Beginner OFF", enabled = app.connected, modifier = Modifier.weight(1f)) {
+                    DevButton("Beginner OFF", enabled = app.connected && writesAllowed, modifier = Modifier.weight(1f)) {
                         vm.setBeginnerMode(false)
                     }
-                    DevButton("Max alt ${maxAltCeiling}m", enabled = app.connected, modifier = Modifier.weight(1f)) {
+                    DevButton("Max alt ${maxAltCeiling}m", enabled = app.connected && writesAllowed, modifier = Modifier.weight(1f)) {
                         vm.setMaxHeight(maxAltCeiling)
                     }
                 }
@@ -256,7 +285,7 @@ fun DeviceScreen(vm: FlightViewModel) {
                 // Re-write every limit under the PC / DJI-Assistant identity (0x0a), the channel a
                 // rooted phone reaches over serial. The FC honours some writes only as PC, so this
                 // is the likely lever for the 30 m cap that clears on the rooted device.
-                DevButton("🔓 Force Unlock (PC identity)", enabled = app.connected, modifier = Modifier.fillMaxWidth()) {
+                DevButton("🔓 Force Unlock (PC identity)", enabled = app.connected && writesAllowed, modifier = Modifier.fillMaxWidth()) {
                     vm.forceUnlockPc()
                 }
                 // Free-entry limit test, type ANY value (including 0 to attempt "no limit") and
@@ -272,12 +301,12 @@ fun DeviceScreen(vm: FlightViewModel) {
                 )
                 LimitEntryRow(
                     label = "Max height",
-                    enabled = app.connected,
+                    enabled = app.connected && writesAllowed,
                     onSet = { vm.setMaxHeight(it) },
                 )
                 LimitEntryRow(
                     label = "Max distance",
-                    enabled = app.connected,
+                    enabled = app.connected && writesAllowed,
                     onSet = { vm.setMaxRadius(it) },
                 )
                 // Low-battery forced-action override. GlassFalcon never auto-lands/RTHs, this
@@ -294,7 +323,7 @@ fun DeviceScreen(vm: FlightViewModel) {
                 )
                 Button(
                     onClick = { confirmBatt = true },
-                    enabled = app.connected,
+                    enabled = app.connected && writesAllowed,
                     colors = ButtonDefaults.buttonColors(containerColor = DjiRed.copy(alpha = 0.2f)),
                 ) { Text("Minimize low-battery RTH / forced land", color = DjiRed, fontSize = 12.sp) }
                 if (confirmBatt) {
@@ -326,10 +355,10 @@ fun DeviceScreen(vm: FlightViewModel) {
                     color = TextSec, fontSize = 10.sp, lineHeight = 14.sp,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DevButton("⚡ Sport Boost", enabled = app.connected, modifier = Modifier.weight(1f)) {
+                    DevButton("⚡ Sport Boost", enabled = app.connected && writesAllowed, modifier = Modifier.weight(1f)) {
                         vm.sportBoost()
                     }
-                    DevButton("🌬 Max Wind Resist", enabled = app.connected, modifier = Modifier.weight(1f)) {
+                    DevButton("🌬 Max Wind Resist", enabled = app.connected && writesAllowed, modifier = Modifier.weight(1f)) {
                         vm.maxWindResistance()
                     }
                 }
@@ -359,6 +388,357 @@ fun DeviceScreen(vm: FlightViewModel) {
                         dismissButton = { TextButton(onClick = { confirmDisable = false }) { Text("Cancel") } },
                     )
                 }
+            }
+        }
+
+        // ── Aircraft controls (LED / motors / failsafe / auth) ───────────
+        // These map straight to FC commands the SDK already builds but that had no on-screen
+        // control before: nav/landing LED (0x03/0xba), motor arm/disarm (0x03/0x0b), RC-lost
+        // failsafe action (0x03/0x3b), and a one-shot Mavic2 auth frame (0x11/0x43) for verifying
+        // the 30 m-gate handshake by hand.
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Aircraft Controls", color = TextSec, fontSize = 11.sp)
+
+                // Landing / navigation LED. ledMode: 0=Off, 1=On, 2=Flash (FlightViewModel).
+                val ledMode by vm.ledMode.collectAsState()
+                Text("Nav / landing LED", color = TextPri, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Off" to 0, "On" to 1, "Flash" to 2).forEach { (label, mode) ->
+                        SegButton(
+                            label = label,
+                            selected = ledMode == mode,
+                            accent = DjiGreen,
+                            enabled = app.connected,
+                            modifier = Modifier.weight(1f),
+                        ) { vm.setLed(mode) }
+                    }
+                }
+
+                // Motors. Arming spins the props with the aircraft on the ground — deliberately
+                // behind a confirm; disarm is immediate (it's the safe direction).
+                var confirmArm by remember { mutableStateOf(false) }
+                Text("Motors", color = TextPri, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { confirmArm = true },
+                        enabled = app.connected,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = DjiRed.copy(alpha = 0.2f)),
+                    ) {
+                        Icon(painterResource(R.drawable.ic_hud_propeller), contentDescription = null,
+                            tint = DjiRed, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Arm motors", color = DjiRed, fontSize = 12.sp)
+                    }
+                    DevButton("■ Disarm", enabled = app.connected, modifier = Modifier.weight(1f)) {
+                        vm.motorDisarm()
+                    }
+                }
+                if (confirmArm) {
+                    AlertDialog(
+                        onDismissRequest = { confirmArm = false },
+                        title = { Text("Arm motors?") },
+                        text = {
+                            Text(
+                                "This spins the propellers with the aircraft on the ground. Keep " +
+                                "clear of the props and have a way to disarm. Only arm if you mean to.",
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { confirmArm = false; vm.motorArm() }) {
+                                Text("Arm", color = DjiRed)
+                            }
+                        },
+                        dismissButton = { TextButton(onClick = { confirmArm = false }) { Text("Cancel") } },
+                    )
+                }
+
+                // RC-lost failsafe action. No read-back frame is decoded yet, so this is set-only;
+                // the selection below reflects the last value written this session, not the FC's.
+                var failsafe by remember { mutableStateOf<Int?>(null) }
+                Text("If the controller signal is lost", color = TextPri, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Hover" to 0, "Land" to 1, "Go Home" to 2).forEach { (label, action) ->
+                        SegButton(
+                            label = label,
+                            selected = failsafe == action,
+                            accent = DjiAmber,
+                            enabled = app.connected,
+                            modifier = Modifier.weight(1f),
+                        ) { failsafe = action; vm.setFailsafe(action) }
+                    }
+                }
+
+                // One-shot Mavic2 auth frame (0x11/0x43). The sender normally runs automatically on
+                // connect; this fires a single frame by hand for verifying the 30 m-gate handshake.
+                DevButton("🔑 Send one auth frame (test)", enabled = app.connected, modifier = Modifier.fillMaxWidth()) {
+                    vm.testMavic2AuthFrame()
+                }
+
+                val cyberpunkAuthOn by vm.cyberpunkAuthEnabled.collectAsState()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Cyberpunk Auth Terminal", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Animated DUML enclave diagnostics & takeoff clearance", color = TextSec, fontSize = 10.sp)
+                    }
+                    Switch(
+                        checked = cyberpunkAuthOn,
+                        onCheckedChange = { vm.setCyberpunkAuthEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Gold,
+                            checkedTrackColor = Gold.copy(alpha = 0.5f),
+                        ),
+                    )
+                }
+
+                DevButton("⚡ Preview Cyberpunk Auth Sequence", enabled = true, modifier = Modifier.fillMaxWidth()) {
+                    vm.triggerAuthTerminalSequence()
+                }
+            }
+        }
+
+        // ── Activation, FlySafe & Local Overrides ────────────────────────
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val ctx = LocalContext.current
+                var tokenStatus by remember { mutableStateOf(DeviceActivation.tokenStatus(ctx)) }
+                var tokenHex by remember { mutableStateOf("") }
+                var tokenMsg by remember { mutableStateOf("") }
+                var flysafeSync by remember { mutableStateOf(DeviceActivation.flysafeDbSyncEnabled) }
+                val hasDb = remember { DeviceActivation.hasBundledFlysafeDb(ctx) }
+                var deviceTokenHex by remember { mutableStateOf(Mavic2Auth.getDeviceTokenHex(ctx)) }
+                var deviceTokenMsg by remember { mutableStateOf("") }
+                val initialCoords = remember { vm.getDemoFallbackCoords() }
+                var demoLatStr by remember { mutableStateOf(initialCoords.first.toString()) }
+                var demoLonStr by remember { mutableStateOf(initialCoords.second.toString()) }
+                var demoMsg by remember { mutableStateOf("") }
+
+                val tokenPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri != null) {
+                        val res = runCatching {
+                            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                ?: error("Could not read selected file")
+                        }.mapCatching { bytes ->
+                            DeviceActivation.saveActivationTokenBytes(ctx, bytes).getOrThrow()
+                        }
+                        if (res.isSuccess) {
+                            tokenStatus = DeviceActivation.tokenStatus(ctx)
+                            tokenMsg = "Imported 64-byte activation token"
+                        } else {
+                            tokenMsg = res.exceptionOrNull()?.message ?: "Import failed"
+                        }
+                    }
+                }
+
+                Text("Activation, FlySafe & Local Overrides", color = TextSec, fontSize = 11.sp)
+                Text("Activation token (0x03/0x11, 64 B): $tokenStatus", color = TextPri, fontSize = 11.sp)
+                OutlinedTextField(
+                    value = tokenHex,
+                    onValueChange = { tokenHex = it },
+                    label = { Text("Custom activation token (128 hex chars)", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DevButton("Save Hex", enabled = tokenHex.isNotBlank(), modifier = Modifier.weight(1f)) {
+                        val res = DeviceActivation.saveActivationTokenHex(ctx, tokenHex)
+                        if (res.isSuccess) {
+                            tokenStatus = DeviceActivation.tokenStatus(ctx)
+                            tokenHex = ""
+                            tokenMsg = "Saved custom 64-byte token"
+                        } else {
+                            tokenMsg = res.exceptionOrNull()?.message ?: "Invalid hex"
+                        }
+                    }
+                    DevButton("Import .bin", enabled = true, modifier = Modifier.weight(1f)) {
+                        tokenPicker.launch(arrayOf("*/*"))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            DeviceActivation.clearActivationToken(ctx)
+                            tokenStatus = DeviceActivation.tokenStatus(ctx)
+                            tokenMsg = "Cleared custom token"
+                        },
+                        modifier = Modifier.weight(0.8f),
+                    ) { Text("Clear", color = TextSec, fontSize = 12.sp) }
+                }
+                if (tokenMsg.isNotEmpty()) Text(tokenMsg, color = Gold, fontSize = 10.sp)
+
+                HorizontalDivider(color = Border)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Sync bundled FlySafe DB on connect", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (hasDb) "Bundled dji.nfzdb2.confumix present (0x03/0xCD + 0xCE)"
+                            else "No FlySafe DB bundled in assets",
+                            color = TextSec, fontSize = 10.sp,
+                        )
+                    }
+                    Switch(
+                        checked = flysafeSync,
+                        onCheckedChange = {
+                            flysafeSync = it
+                            DeviceActivation.flysafeDbSyncEnabled = it
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Gold,
+                            checkedTrackColor = Gold.copy(alpha = 0.5f),
+                        ),
+                    )
+                }
+
+                HorizontalDivider(color = Border)
+                OutlinedTextField(
+                    value = deviceTokenHex,
+                    onValueChange = { deviceTokenHex = it },
+                    label = { Text("Mavic 2 Auth device token (0x11/0x43, 32 hex chars)", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DevButton("Save Token", enabled = deviceTokenHex.isNotBlank(), modifier = Modifier.weight(1f)) {
+                        val res = Mavic2Auth.saveDeviceTokenHex(ctx, deviceTokenHex)
+                        if (res.isSuccess) {
+                            deviceTokenHex = Mavic2Auth.getDeviceTokenHex(ctx)
+                            deviceTokenMsg = "Saved 16-byte device token"
+                        } else {
+                            deviceTokenMsg = res.exceptionOrNull()?.message ?: "Invalid hex"
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            Mavic2Auth.saveDeviceTokenHex(ctx, "")
+                            deviceTokenHex = Mavic2Auth.getDeviceTokenHex(ctx)
+                            deviceTokenMsg = "Reset to default device token"
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Reset Default", color = TextSec, fontSize = 12.sp) }
+                }
+                if (deviceTokenMsg.isNotEmpty()) Text(deviceTokenMsg, color = Gold, fontSize = 10.sp)
+
+                HorizontalDivider(color = Border)
+                Text("Demo fallback coordinates (when no GPS fix)", color = TextSec, fontSize = 10.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = demoLatStr,
+                        onValueChange = { demoLatStr = it },
+                        label = { Text("Lat", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = demoLonStr,
+                        onValueChange = { demoLonStr = it },
+                        label = { Text("Lon", fontSize = 10.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    DevButton("Save", enabled = true, modifier = Modifier.width(72.dp)) {
+                        val lat = demoLatStr.trim().toDoubleOrNull()
+                        val lon = demoLonStr.trim().toDoubleOrNull()
+                        if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                            vm.setDemoFallbackCoords(lat, lon)
+                            demoMsg = "Saved demo coords ($lat, $lon)"
+                        } else {
+                            demoMsg = "Invalid lat/lon"
+                        }
+                    }
+                }
+                if (demoMsg.isNotEmpty()) Text(demoMsg, color = Gold, fontSize = 10.sp)
+            }
+        }
+
+        // ── FC parameters (index tuning, expert) ─────────────────────────
+        // The index-based FC param protocol (0xe0 table size, 0xf7 info, 0xf8 read, 0xf9 write)
+        // was fully plumbed in the VM (fcParamCount / fcParamInfoByIndex / fcParamsByIndex) but had
+        // no screen. This reads one param's FC-declared name/min/max/def + current value and writes
+        // a numeric value back, encoded per the FC's own type — the manual counterpart to the
+        // presets (Sport Boost etc.) above.
+        Card(colors = CardDefaults.cardColors(containerColor = Panel)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("FC Parameters (index tuning, expert)", color = TextSec, fontSize = 11.sp)
+                val count by vm.fcParamCount.collectAsState()
+                val infoMap by vm.fcParamInfoByIndex.collectAsState()
+                val valMap by vm.fcParamsByIndex.collectAsState()
+                var idxStr by remember { mutableStateOf("") }
+                val idx = idxStr.toIntOrNull()
+
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Table size: " + (if (count > 0) "$count" else "—"),
+                        color = if (count > 0) TextPri else TextSec, fontSize = 11.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    DevButton("Probe table size", enabled = app.connected, modifier = Modifier.width(150.dp)) {
+                        vm.probeFcTableSize()
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = idxStr,
+                        onValueChange = { s -> idxStr = s.filter { it.isDigit() }.take(4) },
+                        label = { Text("Param index", fontSize = 10.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    DevButton("Read", enabled = app.connected && idx != null, modifier = Modifier.width(90.dp)) {
+                        idx?.let { vm.readFcParam(it) }
+                    }
+                }
+
+                // FC-declared metadata + current value for the entered index, once read.
+                idx?.let { i ->
+                    val info = infoMap[i]
+                    val raw = valMap[i]
+                    if (info != null) {
+                        Text(info.name.ifBlank { "param[$i]" }, color = DjiGreen, fontSize = 12.sp)
+                        Text(
+                            "min %.3g · max %.3g · def %.3g".format(info.min, info.max, info.def),
+                            color = TextSec, fontSize = 10.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                    }
+                    Text(
+                        "raw: " + (raw?.joinToString(" ") { "%02x".format(it) } ?: "— (Read to fetch)"),
+                        color = if (raw != null) TextPri else TextSec, fontSize = 11.sp,
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    )
+                }
+
+                var writeStr by remember { mutableStateOf("") }
+                val writeVal = writeStr.toDoubleOrNull()
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = writeStr,
+                        onValueChange = { writeStr = it },
+                        label = { Text("Value to write", fontSize = 10.sp) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = { if (idx != null && writeVal != null) vm.writeFcParamNumeric(idx, writeVal) },
+                        enabled = app.connected && idx != null && writeVal != null && infoMap[idx] != null,
+                        modifier = Modifier.width(90.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = DjiRed.copy(alpha = 0.2f)),
+                    ) { Text("Write", color = DjiRed, fontSize = 12.sp) }
+                }
+                Text(
+                    "Read the index first so the value is encoded to the FC's own type. The FC clamps " +
+                    "to its declared min/max; re-Read to confirm what it stored.",
+                    color = TextSec, fontSize = 9.sp, lineHeight = 12.sp,
+                )
             }
         }
 
@@ -458,6 +838,31 @@ private fun DevButton(
 ) {
     OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier) {
         Text(label, fontSize = 11.sp)
+    }
+}
+
+/** One segment of a small radio-style selector: filled with the accent when [selected], a plain
+ *  outline otherwise. Used for pick-one aircraft settings (LED mode, RC-lost action). */
+@Composable
+private fun SegButton(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    if (selected) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = modifier,
+            colors = ButtonDefaults.buttonColors(containerColor = accent.copy(alpha = 0.22f)),
+        ) { Text(label, color = accent, fontSize = 12.sp) }
+    } else {
+        OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier) {
+            Text(label, color = TextSec, fontSize = 12.sp)
+        }
     }
 }
 

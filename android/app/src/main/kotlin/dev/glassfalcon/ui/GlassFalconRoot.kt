@@ -65,6 +65,15 @@ private fun GlassFalconLayout(vm: FlightViewModel, onSettingsVisibilityChanged: 
         // Primary view: full-screen flight / video
         MainScreen(vm, onOpenSettings = { showSettings = true })
 
+        // Cyberpunk Auth Terminal overlay (animated DUML hardware unlock diagnostics)
+        val authTerminalState by vm.authTerminalState.collectAsState()
+        if (authTerminalState.visible) {
+            dev.glassfalcon.ui.components.CyberpunkAuthTerminalOverlay(
+                state = authTerminalState,
+                onDismiss = { vm.dismissAuthTerminal() },
+            )
+        }
+
         // Settings overlay, old tabbed UI behind a gear press
         if (showSettings) {
             SettingsOverlay(vm, onClose = { showSettings = false })
@@ -199,6 +208,7 @@ private fun SettingsOverlay(vm: FlightViewModel, onClose: () -> Unit) {
         "Camera"      to Icons.Filled.Camera,
         "Gimbal"      to Icons.Filled.Adjust,
         "Telemetry"   to Icons.Filled.BarChart,
+        "Radar"       to Icons.Filled.Radar,
         "Mission"     to Icons.Filled.Map,
         "Offload"     to Icons.Filled.Download,
         "Gallery"     to Icons.Filled.PhotoLibrary,
@@ -208,6 +218,7 @@ private fun SettingsOverlay(vm: FlightViewModel, onClose: () -> Unit) {
         "Voice"       to Icons.Filled.RecordVoiceOver,
         "Plugins"     to Icons.Filled.Extension,
         "Flights"     to Icons.Filled.EmojiEvents,
+        "Dev"         to Icons.Filled.Build,
     )
 
     // These screens use default Material3 sizing (built for a normal portrait phone UI) while
@@ -289,15 +300,17 @@ private fun SettingsOverlay(vm: FlightViewModel, onClose: () -> Unit) {
                 0 -> CameraScreen(vm)
                 1 -> GimbalScreen(vm)
                 2 -> TelemetryScreen(vm)
-                3 -> MissionScreen(vm)
-                4 -> OffloadScreen(vm)
-                5 -> GalleryScreen(vm, onGoToOffload = { selectedTab = 4 })
-                6 -> DeviceScreen(vm)
-                7 -> DeviceInfoScreen(vm)
-                8 -> AiSettingsScreen(vm)
-                9 -> VoiceSettingsScreen(vm)
-                10 -> PluginsScreen(vm)
-                11 -> FlightRecordsScreen(vm)
+                3 -> RadarScreen(vm)
+                4 -> MissionScreen(vm)
+                5 -> OffloadScreen(vm)
+                6 -> GalleryScreen(vm, onGoToOffload = { selectedTab = 5 })
+                7 -> DeviceScreen(vm)
+                8 -> DeviceInfoScreen(vm)
+                9 -> AiSettingsScreen(vm)
+                10 -> VoiceSettingsScreen(vm)
+                11 -> PluginsScreen(vm)
+                12 -> FlightRecordsScreen(vm)
+                13 -> DevToolsScreen(vm)
             }
         }
     }

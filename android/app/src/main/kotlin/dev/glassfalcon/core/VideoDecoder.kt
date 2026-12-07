@@ -202,52 +202,20 @@ class VideoDecoder {
                     val seiEnd = p + seiSize
                     if (seiEnd > n) { consumed = j; break@outer }            // payload incomplete
                     i = seiEnd
+                    consumed = i
                     continue@outer
                 }
             }
 
-            // Embedded video outer-frame header (55 cc 4a 57) as false NAL-21, skip by length.
-            if (matchAt(d, nalHdr, VIDEO_MAGIC)) {
-                if (nalHdr + 8 > n) { consumed = j; break@outer }
-                val outerLen = u32le(d, nalHdr + 4)
-                if (outerLen in 1 until 65536) {
-                    val end = nalHdr + 8 + outerLen
-                    if (end > n) { consumed = j; break@outer }
-                    i = end
-                    continue@outer
-                }
+            // Standard NAL: scan for end = next real start code.
+            val sc = findStart(d, nalHdr + 1, n)
+            if (sc < 0) {
+                consumed = j // NAL is incomplete, keep for next chunk
+                break@outer
             }
 
-            // Standard NAL: scan for end = next real start code OR first validated DUML.
-            var pos = nalHdr + 1
-            var nalEnd = -1
-            var skipTo = -1
-            var incomplete = false
-            scan@ while (true) {
-                var sc = findStart(d, pos, n); if (sc < 0) sc = n
-                var dm = findDuml(d, pos, n);  if (dm < 0) dm = n
-                if (dm < sc) {
-                    if (dm + 8 > n) { incomplete = true; break@scan }        // need DUML length
-                    val outerLen = u32le(d, dm + 4)
-                    val plausible = outerLen in 1 until 65536
-                    if (plausible && dm + 8 + outerLen > n) { incomplete = true; break@scan }
-                    if (plausible && isDumlInner(d, dm + 8, outerLen)) {
-                        if (skipTo < 0) nalEnd = dm                          // truncate NAL at first DUML
-                        skipTo = dm + 8 + outerLen
-                        pos = skipTo
-                        continue@scan
-                    }
-                    pos = dm + 1                                            // false DUML, step over
-                } else {
-                    if (sc >= n) { incomplete = true; break@scan }          // no real end yet
-                    if (skipTo < 0) nalEnd = sc
-                    break@scan
-                }
-            }
-            if (incomplete) { consumed = j; break@outer }
-
-            out.add(d.copyOfRange(j, nalEnd))
-            i = if (skipTo >= 0) skipTo else nalEnd
+            out.add(d.copyOfRange(j, sc))
+            i = sc
             consumed = i
         }
         return Pair(out, consumed)

@@ -340,6 +340,35 @@ def flyc_auto_land():
     """
     return flyc_function_control(0x0c)
 
+
+def flyc_send_gps(lat: float, lon: float, unix_sec: int):
+    """cmd_id=0x20, Send GPS To Flyc. Pushes the MOBILE device's GPS position to the FC.
+
+    This is the stream that lifts the 30 m novice cap (GO4 parity, captured live from
+    DJI GO 4 v4.3.64, 2026-07-05). Decoded 13-byte payload:
+      [0]     0x03, fixed type byte
+      [1..4]  latitude  as int32 LE, degrees x 1e7
+      [5..8]  longitude as int32 LE, degrees x 1e7
+      [9..12] unix timestamp, seconds, uint32 LE
+    Send a REAL fix only — never 0,0 and never a hardcoded constant, or the FC distrusts
+    the stream and keeps the 30 m cap.
+    """
+    return (0x03, 0x20, struct.pack(
+        "<BiiI", 0x03, int(lat * 1e7), int(lon * 1e7), int(unix_sec) & 0xffffffff))
+
+
+# ── 0x03/0xDA "Param Init" unlock burst ─────────────────────────────────────
+# Verbatim from a live DJI GO 4 capture (2026-07-07, t+4.38/4.55/4.59 s after USB
+# connect). This is the FC-accepted authorization sequence; version/signature field is
+# 0x2e9f. Send the burst ONCE per session, then repeat the keepalive every ~5 s.
+
+UNLOCK_0XDA_BURST = [
+    (0x03, 0xda, bytes.fromhex("0d5d99da2e9f010000a85f5d002e8ce3fe")),
+    (0x03, 0xda, bytes.fromhex("0d079ada2e9f010000a85f5d002e8ce3fe")),
+    (0x03, 0xda, bytes.fromhex("0d309ada2e9f010000a85f5d002e8ce3fe")),
+]
+UNLOCK_0XDA_KEEPALIVE = (0x03, 0xda, bytes.fromhex("05ff000000"))
+
 def flyc_activation_info(app_id: int = 0, app_level: int = 0, app_version: int = 0):
     """
     cmd_id=0x61, FlyC Activation Info. Payload: app_id/app_level/app_version, u32 LE each.
@@ -552,3 +581,111 @@ def ac_ping():
 def batt_get_status():
     """cmd_set=0x03, cmd_id=0x51, battery status from the battery module directly."""
     return (0x03, 0x51, b"")
+
+import os
+import hmac
+import hashlib
+
+class Mavic2Auth:
+    """Handles the physical-device authentication gate (30m cap unlock)."""
+    DEVICE_TOKEN = bytes.fromhex("d3006306bd44fe08200bfd10025716a5")
+    AUTH_KEY = b"3b1c269783ae421b9e21ec32f41d6f6b"
+    
+    @staticmethod
+    def get_initialization_frame():
+        """Returns the static 64-byte enrollment token required to initialize the FC's auth subsystem."""
+        block1 = "6fe71e0e4e93ca434ab8b9c780107fb75ae4bb529bae2519af3f10db47015933"
+        block2 = "8bcf9738eded28e1d2ca61b30ae603feb384f4d3162d33c0be86be2c26d64a8f"
+        return bytes.fromhex(block1 + block2)
+        
+    @staticmethod
+    def generate_frame():
+        """Generates a valid 0x11/0x43 payload with a unique nonce and valid HMAC-SHA256 signature."""
+        nonce = os.urandom(32)
+        message = nonce + Mavic2Auth.DEVICE_TOKEN
+        signature = hmac.new(Mavic2Auth.AUTH_KEY, message, hashlib.sha256).digest()
+        
+        # Payload is 4 bytes length + nonce + token + signature
+        payload = b"\x50\x00\x00\x00" + nonce + Mavic2Auth.DEVICE_TOKEN + signature
+        return payload
+
+    @staticmethod
+    def get_burst_frame(sequence: int, device_id: bytes):
+        """Generates a valid 0x03/0xDA burst initialization frame."""
+        if len(device_id) != 3:
+            raise ValueError("Device ID must be 3 bytes")
+        payload = bytearray(17)
+        payload[0] = 0x0D
+        payload[1:4] = sequence.to_bytes(3, byteorder='little')
+        payload[4:9] = b"\x2E\x9F\x01\x00\x00"
+        payload[9:12] = device_id
+        payload[12] = 0x00
+        payload[13:17] = b"\x2E\x8C\xE3\xFE"
+        return bytes(payload)
+
+# ── Flight Controller Activation & Geofence Sync (cmd_set 0x03) ───────────────────
+
+def get_activation_state():
+    """Query the activation status of the Flight Controller (Cmd Set 0x03, Cmd ID 0x10)."""
+    return (0x03, 0x10, b"")
+
+def set_activation_token(token_bytes: bytes):
+    """Write the signed activation token to the Flight Controller (Cmd Set 0x03, Cmd ID 0x11)."""
+    return (0x03, 0x11, token_bytes)
+
+def push_geofence_signature(sig_bytes: bytes):
+    """Upload the database Flysafe signature to the Flight Controller (Cmd Set 0x03, Cmd ID 0xcd)."""
+    return (0x03, 0xcd, sig_bytes)
+
+def push_geofence_db_chunk(offset: int, total_size: int, chunk: bytes):
+    """Upload a chunk of the Flysafe database (Cmd Set 0x03, Cmd ID 0xce)."""
+    # Payload format: offset (4 B LE) || total_size (4 B LE) || chunk
+    return (0x03, 0xce, struct.pack("<II", offset, total_size) + chunk)
+
+# ── Smart Flight Modes (Vision/Eye cmd_set 0x09 & Flight Controller cmd_set 0x03) ──
+
+def activetrack_start(target_x: int, target_y: int, width: int, height: int, mode: int = 0):
+    """
+    cmd_set=0x09, cmd_id=0x01. Initiates ActiveTrack.
+    Coordinates are normalized (0-10000). mode: 0=Trace, 1=Profile, 2=Spotlight.
+    """
+    payload = struct.pack("<HHHHB", target_x, target_y, width, height, mode)
+    return (0x09, 0x01, payload)
+
+def activetrack_update(pitch_rate: float, roll_rate: float, yaw_rate: float, throttle: float, ctrl_flag: int):
+    """
+    cmd_set=0x09, cmd_id=0x03. Updates tracking or manual overrides.
+    """
+    payload = struct.pack("<ffffB", pitch_rate, roll_rate, yaw_rate, throttle, ctrl_flag)
+    return (0x09, 0x03, payload)
+
+def activetrack_stop():
+    """cmd_set=0x09, cmd_id=0x02. Stops ActiveTrack."""
+    return (0x09, 0x02, b"\x00")
+
+def poi_set_hotpoint(lat_rad: float, lon_rad: float, alt_m: float, radius_m: float, velocity_ms: float, direction: int = 0, heading: int = 0):
+    """
+    cmd_set=0x03, cmd_id=0x46. Configures Point of Interest (Hotpoint).
+    direction: 0=CW, 1=CCW. heading: 0=Center, 1=Forward, 2=Backward, 3=Free.
+    """
+    payload = struct.pack("<dddffBB", lat_rad, lon_rad, alt_m, radius_m, velocity_ms, direction, heading)
+    return (0x03, 0x46, payload)
+
+def poi_action(action: int):
+    """
+    cmd_set=0x03, cmd_id=0x47. POI action. 0=Start, 1=Stop, 2=Pause, 3=Resume.
+    """
+    return (0x03, 0x47, bytes([action]))
+
+def quickshot_start(sub_mode: int, target_x: int, target_y: int, distance_m: int):
+    """
+    cmd_set=0x09, cmd_id=0x25. Triggers a QuickShot.
+    sub_mode: 1=Dronie, 2=Circle, 3=Helix, 4=Rocket, 5=Boomerang, 6=Asteroid.
+    """
+    payload = struct.pack("<BHHHB", sub_mode, target_x, target_y, distance_m, 1)
+    return (0x09, 0x25, payload)
+
+def quickshot_stop():
+    """cmd_set=0x09, cmd_id=0x26. Cancels QuickShot."""
+    return (0x09, 0x26, b"\x00")
+
